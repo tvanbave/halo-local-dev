@@ -127,6 +127,10 @@ class AutoBlueZTransport(BlueZTransport):
         self.preferred_relays = None
         self.relay_preferred = None
         self.scan_policy = None
+        # Optional callable returning addresses recently found silent (writes
+        # accepted, nothing forwarded back). They are tried only after every
+        # other candidate, and never block connecting.
+        self.relay_skipped = None
         self.observations = {}
         self.latest_candidates = set()
         self.extended_task = None
@@ -260,9 +264,13 @@ class AutoBlueZTransport(BlueZTransport):
             except Exception:
                 preferred, choice, controllers = set(), None, set()  # A preference must never block connecting.
             self.attempted_preference = choice
+            try:
+                skipped = set(self.relay_skipped()) if self.relay_skipped else set()
+            except Exception:
+                skipped = set()  # health records must never block connecting
             def rank(address):
                 usable = address in preferred and candidates[address] >= PREFERRED_RELAY_MIN_RSSI
-                return (address != choice, not usable, -candidates[address], address)
+                return (address in skipped, address != choice, not usable, -candidates[address], address)
             ranked = sorted(candidates.keys() - controllers, key=rank)[:4]
             if not ranked:
                 raise RuntimeError('No eligible CSRMesh Bluetooth bearer found')

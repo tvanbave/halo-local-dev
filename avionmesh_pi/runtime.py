@@ -9,6 +9,7 @@ from .bridge import Bridge, CONTROLLERS, LIGHTS, COLOR_LIGHTS, load_devices
 from .controllers import binding_status, named_inputs
 from .diagnostics import Diagnostics
 from .relay_identity import RelayIdentity
+from .relay_health import RelayHealth
 from .mesh_reports import MeshReports
 from .timing import CommandTimings
 from .errors import OperationNotStarted
@@ -22,6 +23,9 @@ TARGETED_FEEDBACK_GAP = 0.15
 FEEDBACK_RECHECK_MS = 600
 BLUETOOTH_STARTUP_FAILURE_NOTICE = 3
 UNANSWERED_POWER_READ_NOTICE = 3
+PUBLICATION_RETRY_SECONDS = 15
+# dev99: how long HA keeps seeing lights available after the Bluetooth link drops.
+AVAILABILITY_HOLD_MS = 90_000
 
 
 class _BackgroundReadInterrupted(RuntimeError):
@@ -97,6 +101,9 @@ class Runtime:
         self._foreground_waiters = 0
         self._foreground_pending = asyncio.Event()
         self._background_read_task = None
+        self._relay_probe_task = None
+        self.availability_hold_until = None
+        self._held_availability = set()
         self._background_read_idle = asyncio.Event()
         self._background_read_idle.set()
         self._baseline_token = 0
@@ -106,11 +113,19 @@ class Runtime:
         self.diagnostics = Diagnostics(self.clock)
         self.relay_identity = RelayIdentity(store, lambda source: getattr(self.core.devices.get(source), 'product_id', None))
         self.mesh_reports = MeshReports()
+        self.relay_health = RelayHealth(store, self.clock)
+        # A committed change whose publication refresh failed; publication_loop retries it.
+        self.publication_refresh_due = False
+        self.publication_refresh = {'retries': 0, 'last_ms': None, 'last_error': None}
+        if hasattr(transport, 'relay_skipped'):
+            transport.relay_skipped = self.relay_health.skipped
         self.command_timings = CommandTimings(self.clock, self.core.prefix)
         from .scene_engine import SceneEngine
         self.scene_engine = SceneEngine(self)
 
     def emit(self, messages):
+        if self.availability_hold_until is not None:
+            messages = self._apply_availability_hold(list(messages))
         for message in messages:
             self.sink(message)
 
@@ -139,7 +154,68 @@ class Runtime:
             [member['target'] for member in scene['members']],
             fields=('brightness', 'color_temp'))
 
+    def availability_hold_active(self):
+        return self.availability_hold_until is not None and self.clock() < self.availability_hold_until
+
+    def _start_availability_hold(self):
+        """Keep HA from marking lights unavailable during a short Bluetooth reconnect.
+
+        Only Home Assistant's view is held: proofs, readbacks and states are still
+        reset by session() exactly as before. Each held topic resumes normal
+        publication as soon as it is published online again (for a light, after its
+        fresh read in the new session), and every remaining one gets its real
+        availability when the hold ends.
+        """
+        prefix = self.core.prefix
+        held = {prefix + '/availability', prefix + '/mesh/availability'}
+        held.update(m['topic'] for m in self._light_publications(include_state=False, link_online=True)
+                    if m['payload'] == 'online')
+        self._held_availability = held
+        self.availability_hold_until = self.clock() + AVAILABILITY_HOLD_MS
+        self.core.counts['availability_holds'] += 1
+        token = self.availability_hold_until
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # poll() and the next emit still end the hold
+        loop.call_later(AVAILABILITY_HOLD_MS / 1000, self._end_availability_hold, token)
+
+    def _end_availability_hold(self, token=None):
+        if self.availability_hold_until is None or token is not None and token != self.availability_hold_until:
+            return
+        self.availability_hold_until = None
+        held, self._held_availability = self._held_availability, set()
+        if not held or not self.mqtt_ready:
+            return
+        online = self.mesh_ready and self.transport.ready
+        truth = [self.core.intent(self.core.prefix + suffix, 'online' if online else 'offline', True)
+                 for suffix in ('/availability', '/mesh/availability')]
+        truth.extend(self._light_publications(include_state=False))
+        self.emit([m for m in truth if m['topic'] in held])
+
+    def _apply_availability_hold(self, messages):
+        if not self.availability_hold_active():
+            self._end_availability_hold()
+            return messages
+        kept = []
+        for message in messages:
+            topic = message.get('topic')
+            if topic in self._held_availability:
+                if message.get('payload') == 'offline':
+                    continue  # HA keeps the retained "online" while the link recovers
+                if message.get('payload') == 'online':
+                    self._held_availability.discard(topic)  # normal publication resumes
+            kept.append(message)
+        if not self._held_availability:
+            self.availability_hold_until = None
+        return kept
+
     def session(self, *, preserve_lights=()):
+        # dev99: a lost link with HA connected starts a short availability hold.
+        # Failed reconnect attempts also pass here; ready_since is None for those.
+        if (not (self.mesh_ready and self.transport.ready) and self.mqtt_ready
+                and self.core.ready_since is not None and self.availability_hold_until is None):
+            self._start_availability_hold()
         # A disconnected radio invalidates proof, not the fact that a value was
         # previously observed. Keep a separate, explicitly stale display history.
         self._remember_display_readings()
@@ -195,6 +271,9 @@ class Runtime:
             raise ValueError('Expected boolean MQTT ready state')
         previously_ready = self.mqtt_ready
         self.mqtt_ready = ready
+        if not ready:
+            # The broker's will marks the bridge offline; nothing is held across that.
+            self.availability_hold_until, self._held_availability = None, set()
         online = ready and self.mesh_ready and self.transport.ready
         if not online:
             self.core.ready_since = None
@@ -214,9 +293,11 @@ class Runtime:
                 state[field] = observation
         return state
 
-    def _light_publications(self, *, include_state=True, target=None):
+    def _light_publications(self, *, include_state=True, target=None, link_online=None):
         now, quarantined = self.clock(), self.quarantined()
-        online = self.mesh_ready and self.transport.ready and self.mqtt_ready
+        if link_online is None:
+            link_online = self.mesh_ready and self.transport.ready
+        online = link_online and self.mqtt_ready
         messages = []
         for device in self.core.devices.values():
             if (not device.exposed or device.product_id not in LIGHTS
@@ -246,6 +327,7 @@ class Runtime:
         return {"mesh_ready": self.mesh_ready, "mqtt_ready": self.mqtt_ready,
                 "relay_scan_number": getattr(self.transport, "scan_number", None),
                 "relay_identity": self.relay_identity.recorded,
+                "relay_health": self.relay_health.status(),
                 "relay_extended_scan": self.transport.extended_status() if hasattr(self.transport, "extended_status") else None,
                 "bluetooth_starting": self._bluetooth_startup_failures is not None,
                 "bluetooth_startup_retrying": (self._bluetooth_startup_failures or 0) >= BLUETOOTH_STARTUP_FAILURE_NOTICE,
@@ -259,6 +341,7 @@ class Runtime:
                 "command_timings": self.command_timings.summary(),
                 "mqtt_metrics":self.mqtt_metrics() if hasattr(self,"mqtt_metrics") else {}, "last_error": self.last_error,
                 "pending_transactions": len(self.store.journals(pending=True)),
+                "publication_refresh": dict(self.publication_refresh, due=self.publication_refresh_due),
                 "publication_pending": sum(j['kind'] in ('remove', 'external_reset')
                     and j['status'] == 'verified' and j['detail'].get('publication_pending') is True
                     for j in self.store.journals()),
@@ -587,6 +670,7 @@ class Runtime:
             dispatch_started = True
             await self.transport.send(frame)
             accepted = True
+            self.relay_health.sent()
         finally:
             self.diagnostics.transmitted(plaintext,sequence,begun,accepted,session=session,owner=owner,
                 wire_length=len(frame),trailer=frame[-1],dispatch_started=dispatch_started)
@@ -1062,7 +1146,11 @@ class Runtime:
         return messages
 
     def discovery(self):
-        messages = self.core.discovery()
+        try:
+            rooms = self.store.get('device_rooms', {})
+        except Exception:  # rooms are only a naming hint; never block publication
+            rooms = {}
+        messages = self.core.discovery(rooms=rooms)
         quarantined = self.quarantined()
         for message in messages:
             payload = message['payload']
@@ -1460,6 +1548,122 @@ class Runtime:
         progress['state'] = 'done'
         return progress
 
+    def _relay_silent(self):
+        """A relay that keeps accepting writes but forwards nothing is left for another.
+
+        Only an automatically chosen relay can be replaced, and never while an
+        operation holds the radio: it finishes or times out on its own first.
+        """
+        if (not hasattr(self.transport, 'relay_skipped') or getattr(self, 'maintenance', False)
+                or self.operation.locked() or not self.relay_health.silent()):
+            return False
+        self.relay_health.mark_silent()
+        self.core.counts['relay_silent_switches'] += 1
+        return True
+
+    def _probe_target(self):
+        """A light expected to answer: the relay itself when known, else the light heard most recently."""
+        quarantined = self.quarantined()
+        def usable(target):
+            device = self.core.devices.get(target)
+            return device is not None and device.product_id in LIGHTS and target not in quarantined
+        recorded = self.relay_identity.recorded
+        if recorded is None and self.relay_identity.address is not None:
+            try:
+                entry = self.relay_identity._entries().get(self.relay_identity.address)
+                recorded = entry.get('device_id') if isinstance(entry, dict) else None
+            except Exception:
+                recorded = None
+        if usable(recorded):
+            return recorded
+        best, newest = None, None
+        for target in self.core.devices:
+            if not usable(target):
+                continue
+            times = [when for _, when in self._light_observations(target).values()]
+            if times and (newest is None or max(times) > newest):
+                best, newest = target, max(times)
+        return best
+
+    def _maybe_probe_relay(self):
+        """Start one read-only probe of a quiet, automatically chosen relay; never waits for it.
+
+        The probe is a normal background read: it yields to foreground work and
+        never runs during an operation, so it cannot delay a command or a setup.
+        """
+        task = getattr(self, '_relay_probe_task', None)
+        if task is not None and not task.done():
+            return
+        if (not hasattr(self.transport, 'relay_skipped') or getattr(self, 'maintenance', False)
+                or self.operation.locked() or self._foreground_requests
+                or self._background_read_task is not None or not self.relay_health.probe_due()):
+            return
+        target = self._probe_target()
+        if target is None:
+            return
+        self.relay_health.probe_started()
+        self._relay_probe_task = asyncio.create_task(self._probe_relay(target))
+
+    async def _probe_relay(self, target):
+        try:
+            async with self._background_read() as admitted:
+                if admitted:
+                    await self.read_light(target, brightness_only=True)
+        except (ValueError, RuntimeError, OperationNotStarted, asyncio.TimeoutError):
+            pass  # an interrupted or refused probe is not evidence either way
+        finally:
+            self.relay_health.probe_finished()
+
+    def publication_failed(self):
+        """Ask publication_loop to refresh again; the change itself is already saved."""
+        self.publication_refresh_due = True
+
+    def _removal_publication_pending(self):
+        return [j for j in self.store.journals() if j['kind'] in ('remove', 'external_reset')
+                and j['status'] == 'verified' and j['detail'].get('publication_pending') is True]
+
+    async def refresh_publication(self):
+        """Repeat a failed publication refresh from saved state. Never sends a mesh write.
+
+        Returns None when nothing is due or the bridge is busy, True after a
+        refresh and False after another failure (tried again later).
+        """
+        if not (self.publication_refresh_due or self._removal_publication_pending()):
+            return None
+        if self.operation.locked() or self._foreground_requests or getattr(self, 'maintenance', False):
+            return None
+        if not self.mesh_ready:
+            if self.transport.ready and self.publication_refresh_due:
+                # The failed refresh marked the mesh offline while the link stayed up.
+                # Reconnecting starts a fresh session; the refresh follows on the next pass.
+                await self.transport.disconnect()
+            return None
+        from .lifecycle import reload_inventory
+        async with self.operation:
+            try:
+                reload_inventory(self)
+                with self.store.transaction():
+                    for journal in self._removal_publication_pending():
+                        self.store.db.execute('UPDATE journals SET detail=? WHERE id=?',
+                            (json.dumps(dict(journal['detail'], publication_pending=False)), journal['id']))
+            except Exception as error:
+                self.publication_refresh.update(last_ms=self.clock(), last_error=type(error).__name__)
+                return False
+        self.publication_refresh_due = False
+        self.publication_refresh.update(retries=self.publication_refresh['retries'] + 1,
+                                        last_ms=self.clock(), last_error=None)
+        return True
+
+    async def publication_loop(self, interval=PUBLICATION_RETRY_SECONDS):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.refresh_publication()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.publication_refresh.update(last_ms=self.clock(), last_error=type(error).__name__)
+
     async def bluetooth_loop(self):
         delay = 1
         self._bluetooth_startup_failures = 0
@@ -1467,6 +1671,7 @@ class Runtime:
             try:
                 await self.transport.connect()
                 self.relay_identity.start(getattr(self.transport, 'address', None))
+                self.relay_health.start(getattr(self.transport, 'address', None))
                 self.mesh_ready = True
                 self._bluetooth_startup_failures = None
                 self.last_error = None
@@ -1477,7 +1682,11 @@ class Runtime:
                     try:
                         frame, when = await asyncio.wait_for(self.transport.queue.get(), 0.5)
                     except asyncio.TimeoutError:
+                        if self._relay_silent():
+                            break
+                        self._maybe_probe_relay()
                         continue
+                    self.relay_health.heard()
                     self.observe(frame, when)
             except asyncio.CancelledError:
                 raise
@@ -1488,6 +1697,7 @@ class Runtime:
             finally:
                 self.mesh_ready = False
                 self.relay_identity.stop()
+                self.relay_health.stop()
                 await self.transport.disconnect()
                 for _, future, _ in self.waiters:
                     if not future.done():

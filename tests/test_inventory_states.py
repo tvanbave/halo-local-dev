@@ -86,6 +86,10 @@ class InventoryStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.last_known_device_states(),history)
         self.output.clear();self.runtime.publish_current_states()
         self.assertFalse(any(m['topic'].endswith('/state') for m in self.output))
+        # dev99: HA keeps the retained "online" during the reconnect hold, then gets the truth.
+        self.assertFalse(any(m['topic'].endswith('/light/40003/availability') for m in self.output))
+        self.runtime.clock=lambda:10+90_000;self.output.clear();self.runtime.publish_current_states()
+        self.assertFalse(any(m['topic'].endswith('/state') for m in self.output))
         self.assertTrue(any(m['topic'].endswith('/light/40003/availability') and m['payload']=='offline' for m in self.output))
     async def test_display_history_keeps_original_age_across_repeated_reconnects(self):
         self.runtime.session();self.runtime.clock=lambda:30000;self.runtime.session()

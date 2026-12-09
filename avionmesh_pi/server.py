@@ -30,6 +30,7 @@ from .controller_workflow import controller_workflows
 from .ha_readiness import assess as assess_ha
 from .identity import examine
 from .dimmer import DimmerEditor
+from .dimmer_control import FRESH_OBSERVATION_REQUIRED, REVIEW_TAP_WAIT_MS, review_refusal
 from .errors import OperationNotStarted
 from .cloud import CloudSync, CloudImport, CloudImportError
 from .relay_settings import RelayConflict, relay_status, save_preference
@@ -728,7 +729,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             else:
                 return web.json_response({'error':'claim_verification_pending',
                     'transaction':pending[0]['id'],
-                    'message':'Pairing could not be verified automatically. The attempt is safely retained; do not reset or pair this light again.',
+                    'message':'Pairing could not be verified automatically. The attempt is safely retained. Open Operations under Settings to clear it; do not pair this device again until then.',
                     'association_retried':False,'reset_dispatched':False},status=409)
         if data.get('setup_ha') and not result.get('requires_review'):
             result['setup_job'] = await start_job(result['device_id'],
@@ -851,10 +852,26 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
 
     async def preview_dimmer_configuration(request):
         data = await request.json()
+        # Optional: wait up to wait_ms for the owner to tap the dimmer. A preview never sends.
+        wait_ms = data.pop('wait_ms', 0) if isinstance(data, dict) else 0
+        if type(wait_ms) is not int or not 0 <= wait_ms <= REVIEW_TAP_WAIT_MS:
+            raise ValueError('Expected wait_ms from 0 to %d' % REVIEW_TAP_WAIT_MS)
         flag = dimmer_configuration_request(data)
         if runtime.capabilities.get(flag) is not True:
             return web.json_response({'error': flag+'_disabled'}, status=501)
-        return web.json_response(dimmer.preview_configuration(data['target'], data['mode'], data.get('group')))
+        target, loop = data['target'], asyncio.get_running_loop()
+        deadline = loop.time() + wait_ms / 1000
+        while True:
+            seen = runtime.native_observations.get(target)
+            try:
+                return web.json_response(dimmer.preview_configuration(target, data['mode'], data.get('group')))
+            except ValueError as error:
+                if str(error) != FRESH_OBSERVATION_REQUIRED or loop.time() >= deadline:
+                    return web.json_response({'error': 'invalid_request', 'reason': str(error),
+                        'message': review_refusal(error, waited_ms=wait_ms)}, status=400)
+            # Wait for a new tap; anything else that changes is re-checked by the next review.
+            while runtime.native_observations.get(target) is seen and loop.time() < deadline:
+                await asyncio.sleep(0.1)
 
     async def configure_dimmer(request):
         data = await request.json()

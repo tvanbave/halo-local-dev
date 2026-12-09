@@ -95,7 +95,7 @@ def pre_key_claim_profile(journal):
             and type(d.get('submissions_accepted')) is int and d['submissions_accepted'] == 1)
 
 
-def _light_claim_receipt(journal, allowed, product=93):
+def _light_claim_receipt(journal, allowed, product=93, advertised=None, identity_ok=None):
     """Shared integrity checks for a retained supported light claim; ``allowed`` maps phase -> counts.
 
     Dispatch durably records state/count before each send, so a phase/count pair
@@ -124,7 +124,9 @@ def _light_claim_receipt(journal, allowed, product=93):
         from .association import uuid_hash
         raw = bytes.fromhex(identity)
         return (len(raw) == 16 and any(raw) and raw.hex() == identity
-                and advertised_identity(identity).get('candidate_model') == product
+                and (identity_ok(identity, product) if identity_ok is not None
+                     else advertised_identity(identity).get('candidate_model') == product if advertised is None
+                     else (advertised_identity(identity)['vendor'], advertised_identity(identity)['product']) == advertised)
                 and type(d.get('uuid_hash')) is int and d['uuid_hash'] == uuid_hash(raw))
     except ValueError:
         return False
@@ -161,12 +163,45 @@ def a19_public_key_claim_profile(journal):
     return _light_claim_receipt(journal, {'public_key': range(2, 8)}, product=134)
 
 
+# Anyplace dimmers advertise vendor 26, product 2 (both owner-installation claims of #32915
+# and #32932, 2026-11-29). The catalog maps no model to that pair, so the profile below
+# requires the exact pair and the claim's own product 81 instead of a catalog hint.
+ANYPLACE_ADVERTISED = (26, 2)
+
+
+def anyplace_public_key_claim_profile(journal):
+    """Anyplace (81) only: public-key submissions 2..7, never address or network-key TX.
+
+    Association numbering is the bridge's own and is the same for every model: the
+    request is submission 1, public-key chunks 2..7, the address 10 and the network key
+    11 and 12. Like the light profiles, this is a dispatch receipt profile, not physical
+    reset proof; recovery also requires isolated ownership, a verified exact-UUID removal
+    of any earlier pairing and a fresh exact unpaired UUID.
+    """
+    return _light_claim_receipt(journal, {'public_key': range(2, 8)}, product=81,
+                                advertised=ANYPLACE_ADVERTISED)
+
+
+def anyplace_pre_network_key_claim_profile(journal):
+    """Anyplace (81) only: stopped at confirm (8), random (9) or DeviceID (10), never the network key.
+
+    Same receipt rules as the RL4 pre-network-key profile, with the exact Anyplace advertised
+    pair. The dimmer may hold the proposed address, so recovery retires it permanently; without
+    submissions 11 and 12 it cannot hold this mesh's key.
+    """
+    return _light_claim_receipt(journal, {'confirm': (8,), 'random': (9,), 'device_id': (10,)}, product=81,
+                                advertised=ANYPLACE_ADVERTISED)
+
+
 def a19_pre_address_claim_profile(journal):
     """Recognize a first-request timeout or an existing public-key-only receipt."""
     if a19_public_key_claim_profile(journal):
         return True
-    if not _light_claim_receipt(journal, {'association': (1,)}, product=134):
-        return False
+    return _light_claim_receipt(journal, {'association': (1,)}, product=134) and _first_request_timeout(journal)
+
+
+def _first_request_timeout(journal):
+    """Only the association request went out, and the device's reply timed out in the same session."""
     detail = journal['detail']
     timing = detail.get('association_timing')
     observed = detail.get('failure_observation')
@@ -183,3 +218,76 @@ def a19_pre_address_claim_profile(journal):
             and type(step.get('write_finished_ms')) is int and step['write_finished_ms'] >= 0
             and observed.get('same_session') is True and observed.get('transport_ready') is True
             and observed.get('queue_overflow') is False)
+
+
+# Every model the bridge pairs. Battery models are found only while awake.
+PAIRABLE_MODELS = (93, 134, 127, 126, 91, 81)
+BATTERY_MODELS = (81, 126)
+_NO_KEY_PHASES = {'public_key': range(2, 8), 'confirm': (8,), 'random': (9,), 'device_id': (10,)}
+
+
+def claim_identity_consistent(identity, product):
+    """The retained UUID does not contradict the claimed model.
+
+    Where the advertisement maps to a model it must be this one. Anyplace (81) needs its
+    exact advertised pair. A model with no known advertised mapping (126) needs an
+    advertisement that maps to nothing else. A catalog hint is never verified identity.
+    """
+    try:
+        hint = advertised_identity(identity)
+    except (TypeError, ValueError):
+        return False
+    if type(product) is not int or product not in PAIRABLE_MODELS:
+        return False
+    if product == 81:
+        return (hint['vendor'], hint['product']) == ANYPLACE_ADVERTISED
+    if product == 126:
+        return hint['candidate_model'] is None and (hint['vendor'], hint['product']) != ANYPLACE_ADVERTISED
+    return hint['candidate_model'] == product
+
+
+def no_key_claim_profile(journal):
+    """Any pairable model stopped before the network key could have been sent.
+
+    Accepted: submissions 2..10 (public key, confirmation, random value, DeviceID) with every
+    submission accepted, or submission 1 alone when the device's first reply timed out in the
+    same session. The network key is only ever submissions 11 and 12, so the device cannot
+    hold this mesh's key. From confirmation on it may hold the proposed address, which
+    recovery retires permanently. This is the same rule the RL4, A19 and Anyplace profiles
+    apply, for every model; it is a dispatch receipt profile, not reset proof.
+    """
+    detail = journal.get('detail') if isinstance(journal, dict) else None
+    product = detail.get('product_id') if isinstance(detail, dict) else None
+    if type(product) is not int or product not in PAIRABLE_MODELS:
+        return False
+    if _light_claim_receipt(journal, _NO_KEY_PHASES, product=product, identity_ok=claim_identity_consistent):
+        return True
+    return (_light_claim_receipt(journal, {'association': (1,)}, product=product, identity_ok=claim_identity_consistent)
+            and _first_request_timeout(journal))
+
+
+def owner_reset_claim_profile(journal):
+    """Any other uncertain pairing of a pairable model, once the owner has reset the device.
+
+    Used where the network key may have been sent (submissions 11 or 12, a completed exchange
+    whose proof is missing) or the receipt cannot prove what was sent (a partly accepted
+    send). Only the owner's physical reset plus a fresh sighting of this exact UUID unpaired
+    can clear it; the address is retired for good and pairing is never retried.
+    """
+    if not isinstance(journal, dict) or not isinstance(journal.get('detail'), dict):
+        return False
+    d, target = journal['detail'], journal.get('target')
+    identity = d.get('uuid')
+    if (journal.get('kind') != 'claim' or journal.get('status') != 'uncertain'
+            or type(target) is not int or not 32896 <= target <= 65407 or target == 32898
+            or d.get('inventory_complete') is not True
+            or not isinstance(identity, str) or len(identity) != 32
+            or not claim_identity_consistent(identity, d.get('product_id'))):
+        return False
+    try:
+        from .association import uuid_hash
+        raw = bytes.fromhex(identity)
+    except ValueError:
+        return False
+    return (len(raw) == 16 and any(raw) and raw.hex() == identity
+            and type(d.get('uuid_hash')) is int and d['uuid_hash'] == uuid_hash(raw))

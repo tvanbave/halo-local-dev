@@ -199,7 +199,8 @@ class A19RetirementTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_later_phase_or_bad_counts_never_retires(self):
         item=await self.failed()
-        for phase,count in (('association',1),('confirm',8),('random',9),('device_id',10),('network_key',11),('network_key',12)):
+        # Confirm/random/DeviceID stops retire under the shared no-key rule (test_uniform_claim_recovery).
+        for phase,count in (('association',1),('network_key',11),('network_key',12)):
             modified=copy.deepcopy(item);modified['detail'].update(association_phase=phase,submissions_attempted=count,submissions_accepted=count)
             self.replace(modified);await self.assert_blocked(item);self.replace(item)
         modified=copy.deepcopy(item);modified['detail']['submissions_accepted']=4

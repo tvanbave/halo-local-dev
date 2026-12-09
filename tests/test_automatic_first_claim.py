@@ -123,7 +123,9 @@ class AutomaticFirstClaimTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):await self.claims.claim(base.IDENTITY,'Ordinary',93,inventory_complete=True)
         self.automatic()
         receipt,=self.store.journals()
-        with self.assertRaises(ValueError):await self.claims.reconcile_owner_reset(receipt['id'],True)
+        # Without the owner's reset declaration nothing is retired; automatic mode adds no authority.
+        with self.assertRaises(ValueError):await self.claims.reconcile_owner_reset(receipt['id'],False)
+        self.assertEqual(self.store.journals(pending=True)[0]['id'],receipt['id'])
 
 class AutomaticModeConfigTests(unittest.TestCase):
     def test_automatic_requires_explicit_bootstrap_and_null_relay(self):

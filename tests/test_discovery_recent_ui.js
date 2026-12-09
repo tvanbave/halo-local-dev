@@ -25,6 +25,14 @@ function fixture(replies=[{devices:[one]},{devices:[]},{devices:[]}]){
  await f.run('startClaims()');assert.equal(f.calls.filter(c=>c.url==='/api/claim').length,1);
  assert.equal(f.calls.find(c=>c.url==='/api/claim').body.uuid,one.uuid);
  console.log('PASS earlier-round identity remains selectable and pairs once after a later scan misses it');
+ for(const [field,value,text] of [['pending_transactions',1,'An earlier operation needs review first'],['mesh_ready',false,'not connected to the mesh']]){
+  f=fixture();await f.run('startSearch()');assert.equal(f.run('rowReady(wizRows()[0])'),true);f.S.status[field]=value;
+  f.run("wizRows()[0].sel=true");f.messages.length=0;f.run('confirmPair()');
+  assert.equal(f.messages.length,1);assert(f.messages[0].includes(text),f.messages[0]);
+  f.messages.length=0;await f.run('startClaims()');assert(f.messages[0].includes(text));
+  assert.equal(f.calls.filter(c=>c.url==='/api/claim').length,0);assert.equal(f.S.wiz.step,1);
+ }
+ console.log('PASS Pair says why it is waiting instead of doing nothing');
  f=fixture([{devices:[one],candidates:[{...one,age_ms:1000,fresh:true}]},{devices:[],candidates:[{...one,age_ms:99999,fresh:false}]},{devices:[],candidates:[{...one,age_ms:99999,fresh:false}]}]);
  await f.run('startSearch()');assert.equal(f.run('wizRows()[0].lastSeen'),99000);
  f.setNow(399001);assert.equal(f.run('rowReady(wizRows()[0])'),false);

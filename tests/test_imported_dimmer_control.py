@@ -82,11 +82,13 @@ class ImportedDimmerTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(0)
             self.assertEqual(job['state'], 'completed', job)
-            self.assertTrue(job['result']['acceptance_required'])
-            self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
+            # The owner's test tap reached the new target, so the change finished on its own.
+            self.assertFalse(job['result']['acceptance_required'])
+            self.assertTrue(job['result']['accepted_observed_behavior'])
             response = await client.post('/api/dimmer/accept', headers=headers,
                 json={'transaction': job['result']['transaction']})
             self.assertEqual(response.status, 200)
+            self.assertTrue((await response.json())['already_accepted'])
         self.assertEqual(len(self.radio.frames), 1)
         receipt, = self.store.journals()
         self.assertEqual(receipt['detail']['cloud_source'], self.store.get('cloud_device_sources')['40001'])
@@ -199,14 +201,14 @@ class ImportedDimmerTests(unittest.IsolatedAsyncioTestCase):
             self.preview()
         self.assertEqual(self.radio.frames, [])
 
-    async def test_review_and_accept_are_bound_to_the_same_import(self):
+    async def test_review_and_change_are_bound_to_the_same_import(self):
         self.radio.command(260)
-        result = await self.submit(self.preview())
+        preview = self.preview()
         sources = self.store.get('cloud_device_sources')
         sources['40001']['location_id'] = 'changed'
         self.store.set('cloud_device_sources', sources)
-        with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
-        self.assertEqual(self.view()['control_configuration']['state'], 'needs_review')
+        with self.assertRaises((ValueError, OperationNotStarted)):
+            await self.submit(preview)
+        self.assertNotEqual(self.view()['control_configuration'].get('mode'), 'ha')
         self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
-        self.assertEqual(len(self.radio.frames), 1)
+        self.assertEqual(self.radio.frames, [])

@@ -51,9 +51,10 @@ function fixture({replies = {}, status = 200, confirmed = true, fresh = true, ra
   assert(html.includes('Needs review (8)') && html.includes('History (1)') && !html.includes('Finished and verified'));
   assert(html.includes('Keypad button change · Wall keypad (#40001)') && html.includes('Outcome not confirmed'));
   assert(html.includes('It can check without sending the change again'));
-  assert(html.includes('so the light cannot have joined') && !html.includes('Stopped after the proposed address</p>'));
+  assert(html.includes('so the device cannot have joined') && !html.includes('Stopped after the proposed address</p>'));
   assert(html.includes('Finish the button change') && html.includes('Close it (nothing was sent)'));
   assert(html.includes('The bridge offers no safe step'), 'an operation with no step is still shown');
+  assert(html.includes('Until it is cleared, pairing and other setup changes wait.') && !html.includes('blocks nothing'));
   assert(html.includes('steps this page does not know: future_step'));
   f.run('Ops.showHistory = true');
   assert(f.run('viewOperations()').includes('Finished and verified'));
@@ -325,8 +326,8 @@ function fixture({replies = {}, status = 200, confirmed = true, fresh = true, ra
   await f.run("runOperation('removed','refresh_removed_publication')");
   assert.deepEqual(f.posts(),[{url:'/api/reconcile',body:{transaction:'removed'}}]);
   const outcome=f.run("opsOutcome({}, {}, {removed:true,publication_pending:true})");
-  assert(outcome.review&&outcome.text.includes('Removal is confirmed'));
-  ok('Confirmed removal with pending publication stays actionable in Needs review');
+  assert(!outcome.review&&outcome.text.includes('Removal is confirmed')&&outcome.text.includes('on its own'));
+  ok('Confirmed removal with pending publication stays listed and says the bridge finishes cleanup itself');
 
 
 
@@ -393,7 +394,7 @@ function fixture({replies = {}, status = 200, confirmed = true, fresh = true, ra
   assert(failed.review&&failed.text.includes('Pairing is still not confirmed'));
   assert(!failed.text.includes('reset the device'));
   const pendingPublication=f.run('opsOutcome(claim,{}, {verified:true,associated:true,device_id:40126,publication_pending:true})');
-  assert(pendingPublication.review&&pendingPublication.text.includes('Publication still needs review'));
+  assert(!pendingPublication.review&&pendingPublication.text.includes('finishes its Home Assistant update on its own'));
   const unknownEntry=f.run('opsOutcome(claim,{}, {verified:true})');
   assert(unknownEntry.text.includes('Pairing verified')&&!unknownEntry.text.includes('was added'));
   ok('Claim outcomes distinguish verified pairing, publication review and unconfirmed checks without recommending reset');
@@ -427,6 +428,119 @@ function fixture({replies = {}, status = 200, confirmed = true, fresh = true, ra
   html = f.run("opsCard({id:'s-ok', kind:'scene', target:40001, status:'verified', detail:{action:'remove', prior:{name:'Movie'}, desired:null, completed:true}, recovery:{actions:[]}})");
   assert(html.includes('Scene removal · Movie') && html.includes('Finished and verified'));
   ok('Scene operations use plain labels and offer read, continue and set aside');
+
+  // A stopped Anyplace pairing: dimmer wording, a wake prompt, and a plain not-seen result.
+  TX.push({id:'t-any', kind:'claim', target:40008, status:'uncertain', detail:{product_id:81, uuid_hash:7},
+    recovery:{actions:['retire_pre_key_claim'], reason:'Pairing stopped before address or network key submission'}});
+  let asked = '';
+  f = fixture({replies:{'/api/claim/pre-key-retire':{reset_verified:false, retired:false, requires_review:true, association_retried:false}}});
+  f.context.confirm = text => { asked = text; return true; };
+  await f.run('loadOperations()');
+  html = f.run('viewOperations()');
+  assert(html.includes('>Confirm the dimmer is still unpaired<') && html.includes('so the device cannot have joined'));
+  assert(html.includes('>Confirm the light is still unpaired<') === false, 'no light wording for the dimmer');
+  const running = f.run("runOperation('t-any','retire_pre_key_claim')");
+  assert(f.run("Ops.results.get('t-any').text").includes('Press the small Wake-Up button'));
+  await running;
+  assert(asked.includes('press the small Wake-Up button') && asked.includes('15 seconds'), asked);
+  assert.deepEqual(f.posts().map(c => [c.url, c.body]), [['/api/claim/pre-key-retire', {transaction:'t-any'}]]);
+  assert(f.run("Ops.results.get('t-any').text").includes('did not see this dimmer as unpaired, so nothing was changed'));
+  f = fixture({replies:{'/api/claim/pre-key-retire':{reset_verified:false, pre_key_retired:true, retired:true, address_retired:true,
+    association_retried:false, automatic_reclaim:false}}});
+  await f.run('loadOperations()');
+  await f.run("runOperation('t-any','retire_pre_key_claim')");
+  assert(f.run("Ops.results.get('t-any').text").includes('add the dimmer again when ready'));
+  TX.pop();
+  ok('A stopped Anyplace pairing asks for a wake and speaks about the dimmer');
+
+  // Stopped after the address but before the network key: same wake step, address named.
+  TX.push({id:'t-any-nk', kind:'claim', target:40009, status:'uncertain', detail:{product_id:81, uuid_hash:8},
+    recovery:{actions:['retire_pre_network_key_claim'], reason:'Stopped after the proposed address but before the network key'}});
+  asked = '';
+  f = fixture({replies:{'/api/claim/pre-key-retire':{reset_verified:false, pre_key_retired:true, retired:true, address_retired:true,
+    association_retried:false, automatic_reclaim:false}}});
+  f.context.confirm = text => { asked = text; return true; };
+  await f.run('loadOperations()');
+  html = f.run('viewOperations()');
+  assert(html.includes('>Confirm the dimmer is unpaired again<') && html.includes('so the device cannot have joined'), html);
+  assert(html.includes(`runOperation('t-any-nk','retire_pre_network_key_claim')" >Confirm the dimmer is unpaired again<`), 'the dimmer row has the dimmer label');
+  assert(html.includes(`runOperation('t-any-nk','retire_pre_network_key_claim')" >Confirm the light`) === false, 'no light wording for the dimmer');
+  const runningNk = f.run("runOperation('t-any-nk','retire_pre_network_key_claim')");
+  assert(f.run("Ops.results.get('t-any-nk').text").includes('Press the small Wake-Up button'));
+  await runningNk;
+  assert(asked.includes('address 40009') && asked.includes('press the small Wake-Up button') && asked.includes('15 seconds'), asked);
+  assert.deepEqual(f.posts().map(c => [c.url, c.body]), [['/api/claim/pre-key-retire', {transaction:'t-any-nk'}]]);
+  assert(f.run("Ops.results.get('t-any-nk').text").includes('add the dimmer again when ready'));
+  TX.pop();
+  ok('An Anyplace pairing stopped at the address uses the same wake step');
+
+  // Every model: a light that may hold the key is reset by hand and verified; a battery keypad gets its wake prompt.
+  TX.push({id:'t-light-key', kind:'claim', target:40010, status:'uncertain', detail:{product_id:93, uuid_hash:9},
+    recovery:{actions:['verify_claim_owner_reset'], reason:'fresh_proof_required; no association retry'}});
+  TX.push({id:'t-126', kind:'claim', target:40011, status:'uncertain', detail:{product_id:126, uuid_hash:10},
+    recovery:{actions:['retire_pre_key_claim'], reason:'Pairing stopped before address or network key submission'}});
+  asked = '';
+  f = fixture({replies:{'/api/claim/reset-reconcile':{reset_verified:true, retired:true, association_retried:false, automatic_reclaim:false}}});
+  f.context.confirm = text => { asked = text; return true; };
+  await f.run('loadOperations()');
+  html = f.run('viewOperations()');
+  assert(html.includes(`runOperation('t-light-key','verify_claim_owner_reset')" >I reset the light: verify it<`), html);
+  assert(html.includes(`runOperation('t-126','retire_pre_key_claim')" >Confirm the keypad is still unpaired<`));
+  await f.run("runOperation('t-light-key','verify_claim_owner_reset')");
+  assert(asked.includes('factory-reset this exact light') && asked.includes('retires address 40010') && !asked.includes('Wake-Up'), asked);
+  assert.deepEqual(f.posts().map(c => [c.url, c.body]), [['/api/claim/reset-reconcile', {transaction:'t-light-key', owner_reset:true}]]);
+  assert(f.run("Ops.results.get('t-light-key').text").includes('saw the light unpaired after your reset'));
+  const running126 = f.run("runOperation('t-126','retire_pre_key_claim')");
+  assert(f.run("Ops.results.get('t-126').text").includes('Press the bottom Power/Off button of the keypad once now'));
+  await running126;
+  assert(asked.includes('press the bottom Power/Off button of this keypad once') && asked.includes('15 seconds'), asked);
+  f = fixture({replies:{'/api/claim/reset-reconcile':{reset_verified:false, retired:false, requires_review:true, association_retried:false}}});
+  await f.run('loadOperations()');
+  await f.run("runOperation('t-light-key','verify_claim_owner_reset')");
+  assert(f.run("Ops.results.get('t-light-key').text").includes('did not see this light as unpaired, so nothing was changed'));
+  TX.pop(); TX.pop();
+  ok('Every model clears a stopped pairing the same way; only battery devices ask for a wake');
+
+  // A managed dimmer change left open finishes with one test tap; there is no separate accept step.
+  TX.push({id:'t-dim-managed', kind:'dimmer_edit', target:40012, status:'uncertain',
+    detail:{product_id:81, control_schema:'dimmer-control-v1'}, recovery:{actions:['reconcile'], reason:'evidence_required; ambiguous writes are not retried'}});
+  asked = '';
+  f = fixture({replies:{'/api/reconcile':{accepted:true, job_id:'job-dim'}}});
+  f.context.confirm = text => { asked = text; return true; };
+  await f.run('loadOperations()');
+  html = f.run('viewOperations()');
+  assert(html.includes(`runOperation('t-dim-managed','reconcile')" >Finish with a test tap<`), html);
+  assert(!html.includes(`runOperation('t-dim-managed','accept_fresh_observation')`));
+  await f.run("runOperation('t-dim-managed','reconcile')");
+  assert(asked.includes('Wake-Up') && asked.includes('setup is finished'), asked);
+  TX.pop();
+  ok('A managed dimmer change finishes with one test tap from Operations');
+
+  // Every dimmer setup that waits for a tap finishes the same way, from Operations or the device card.
+  for (const [kind, product, wake] of [['accessory_setup', undefined, false], ['accessory_native_setup', 91, false], ['anyplace_setup', 81, true]]) {
+    TX.push({id:'t-'+kind, kind, target:40013, status:'uncertain', detail:{product_id:product, assignment_attempted:true},
+      recovery:{actions:['reconcile'], reason:'evidence_required; ambiguous writes are not retried'}});
+    asked = '';
+    f = fixture({replies:{'/api/reconcile':{accepted:true, job_id:'job-'+kind}}});
+    f.context.confirm = text => { asked = text; return true; };
+    await f.run('loadOperations()');
+    html = f.run('viewOperations()');
+    assert(html.includes(`runOperation('t-${kind}','reconcile')" >Finish with a test tap<`), kind);
+    const card = f.run(`opsFinishButton('t-${kind}')`);
+    assert(card.includes('finishWithTap(') && card.includes('Finish with a test tap'), card);
+    await f.run(`finishWithTap('t-${kind}')`);
+    assert.deepEqual(f.posts().slice(-1), [{url:'/api/reconcile', body:{transaction:'t-'+kind}}]);
+    assert.equal(asked.includes('Wake-Up'), wake, asked);
+    assert(asked.includes('Tap On once') || asked.includes('tap On once'), asked);
+    assert(f.run(`Ops.results.get('t-${kind}').text`).includes('Waiting for the tap'));
+    TX.pop();
+  }
+  // A transaction the page cannot finish in place opens it in Operations instead.
+  f = fixture();
+  await f.run('loadOperations()');
+  await f.run("finishWithTap('missing-receipt')");
+  assert.deepEqual(f.posts(), []);
+  ok('Accessory, direct and Anyplace setups finish with a test tap in place; unknown records open Operations');
 
   console.log(JSON.stringify({passed:true, checks:passed}));
 })().catch(e => { console.error(e); process.exit(1); });

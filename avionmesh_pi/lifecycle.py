@@ -13,6 +13,13 @@ from .errors import OperationNotStarted
 from .cloud_provenance import device_source, retain_cloud_devices
 
 
+def publication_failed(runtime):
+    """A saved change could not refresh publication; the runtime retries it by itself."""
+    note = getattr(runtime, 'publication_failed', None)
+    if callable(note):
+        note()
+
+
 def reload_inventory(runtime):
     """Refresh publication state after an already committed metadata transaction."""
     # Keep original timestamps only for unchanged identities and exposure.
@@ -495,6 +502,7 @@ class Lifecycle:
             # The exact-UUID proof and retirement are already durable. Do not
             # turn a publication failure into an ambiguous removal or retry it.
             r.mesh_ready = False
+            publication_failed(r)
             return dict(result, publication_pending=True, requires_review=True)
         return dict(result, publication_pending=False)
 

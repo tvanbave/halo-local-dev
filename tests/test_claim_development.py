@@ -223,16 +223,17 @@ class ClaimDevelopmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(claimed['device_id'],original['target'])
         self.assertEqual(len(self.store.inventory()['devices']),1)
 
-    async def test_reset_recovery_requires_owner_declaration_and_capability(self):
+    async def test_reset_recovery_requires_owner_declaration_not_a_setting(self):
         original=await self.uncertain()
         count=len(self.transport.frames)
         for value in (False,1,None):
             with self.assertRaises(ValueError):
                 await self.claims.reconcile_owner_reset(original['id'],value)
-        self.runtime.capabilities['claim_reset_recovery']=False
-        with self.assertRaises(ValueError):
-            await self.claims.reconcile_owner_reset(original['id'],True)
         self.assertEqual(len(self.transport.frames),count)
+        # Every model recovers the same way; the old claim_reset_recovery switch no longer hides it.
+        self.runtime.capabilities['claim_reset_recovery']=False
+        self.assertTrue((await self.claims.reconcile_owner_reset(original['id'],True))['retired'])
+        self.assertEqual(len(self.transport.frames),count+1)  # discovery only
 
     async def test_missing_reset_identity_preserves_pending_claim(self):
         original=await self.uncertain()
@@ -241,12 +242,17 @@ class ClaimDevelopmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['retired'])
         self.assertEqual(self.store.journals(pending=True)[0],original)
 
-    async def test_light_claim_reset_remains_unsupported(self):
+    async def test_light_claim_reset_follows_the_same_owner_reset_rule(self):
         original=await self.uncertain(93)
+        self.assertIn('verify_claim_owner_reset',recovery_advice(original)['actions'])
         before=len(self.transport.frames)
         with self.assertRaises(ValueError):
-            await self.claims.reconcile_owner_reset(original['id'],True)
+            await self.claims.reconcile_owner_reset(original['id'],False)
         self.assertEqual(len(self.transport.frames),before)
+        result=await self.claims.reconcile_owner_reset(original['id'],True)
+        self.assertTrue(result['retired']);self.assertFalse(result['association_retried'])
+        self.assertEqual(len(self.transport.frames),before+1)  # discovery only
+        self.assertIn(original['target'],self.store.get('retired_addresses'))
 
     async def test_reset_proof_never_survives_session_change(self):
         original=await self.uncertain()

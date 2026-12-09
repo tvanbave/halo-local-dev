@@ -51,6 +51,19 @@ class BootstrapResetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current['status'], 'uncertain')
         self.assertEqual(self.store.get('retired_addresses', []), [])
 
+    async def assert_general_owner_reset(self):
+        """Outside the first-device scope the general rule for every model applies: the owner's
+        reset declaration is still required, then one fresh exact sighting retires the attempt."""
+        await self.assert_refused_without_dispatch(owner=False)
+        before = len(self.transport.frames)
+        result = await self.claims.reconcile_owner_reset(self.receipt['id'], True)
+        self.assertTrue(result['retired'])
+        self.assertFalse(result['association_retried'])
+        self.assertFalse(result['automatic_reclaim'])
+        self.assertEqual(len(self.transport.frames), before + 1)  # discovery only
+        self.assertEqual(self.transport.association_starts, 1)
+        self.assertIn(self.receipt['target'], self.store.get('retired_addresses'))
+
     async def test_owner_reset_retires_only_then_manual_reclaim_uses_new_address(self):
         before = len(self.transport.frames)
         result = await self.claims.reconcile_owner_reset(self.receipt['id'], True)
@@ -77,25 +90,25 @@ class BootstrapResetTests(unittest.IsolatedAsyncioTestCase):
         for value in (False, None, 1):
             await self.assert_refused_without_dispatch(value)
 
-    async def test_runtime_bootstrap_required(self):
+    async def test_without_bootstrap_the_general_owner_reset_rule_applies(self):
         self.runtime.bootstrap = None
-        await self.assert_refused_without_dispatch()
+        await self.assert_general_owner_reset()
 
-    async def test_selected_mac_must_match(self):
+    async def test_other_selected_mac_uses_the_general_owner_reset_rule(self):
         self.runtime.bootstrap.selected_address = '05:04:03:02:01:01'
-        await self.assert_refused_without_dispatch()
+        await self.assert_general_owner_reset()
 
     async def test_retained_profile_must_match(self):
         self.change_detail(uuid=base.IDENTITY.hex())
         await self.assert_refused_without_dispatch()
 
-    async def test_existing_groups_exclude_reset(self):
+    async def test_existing_groups_use_the_general_owner_reset_rule(self):
         self.group()
-        await self.assert_refused_without_dispatch()
+        await self.assert_general_owner_reset()
 
-    async def test_accepted_claim_history_excludes_reset(self):
+    async def test_accepted_claim_history_uses_the_general_owner_reset_rule(self):
         self.accepted_history()
-        await self.assert_refused_without_dispatch()
+        await self.assert_general_owner_reset()
 
     async def test_scope_changes_during_scan_cannot_retire(self):
         changes = [lambda: setattr(self.runtime, 'bootstrap', None),
@@ -119,8 +132,8 @@ class BootstrapResetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.get('retired_addresses', []), [])
                 self.assertEqual(self.transport.association_starts, 1)
 
-    async def test_existing_mesh_admission_excludes_reset(self):
+    async def test_existing_mesh_admission_uses_the_general_owner_reset_rule(self):
         receipt = self.store.get('tx_admission')
         receipt['document']['mode'] = 'verified_history'
         self.store.set('tx_admission', receipt)
-        await self.assert_refused_without_dispatch()
+        await self.assert_general_owner_reset()

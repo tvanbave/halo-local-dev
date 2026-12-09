@@ -30,6 +30,9 @@ class DimmerConfigurationHttpTests(unittest.IsolatedAsyncioTestCase):
         self.observe_source()
 
     def observe_source(self):
+        # The bridge has heard this dimmer command group 291, so it has a destination; a brand-new
+        # dimmer with none is covered by test_dimmer_unassigned_review.
+        self.store.observe_target(291, 40001)
         self.runtime.native_observations[40001] = ({'target': 291, 'sequence': 10,
             'target_generation': 1, 'payload': '000a012300ff00000000'}, 10)
 
@@ -114,6 +117,57 @@ class DimmerConfigurationHttpTests(unittest.IsolatedAsyncioTestCase):
                     return await self.control_action()
             self.assertEqual(await asyncio.create_task(queued_read()), busy)
         self.assertEqual(await self.control_action(), {'enabled': True, 'reason': 'available'})
+
+    async def test_preview_without_a_recent_tap_explains_the_refusal(self):
+        del self.runtime.native_observations[40001]
+        response = await self.preview()
+        self.assertEqual(response.status, 400)
+        body = await response.json()
+        self.assertEqual(body['error'], 'invalid_request')
+        self.assertEqual(body['reason'], 'Fresh current native target observation required')
+        self.assertIn('did not hear the dimmer', body['message'])
+        await self.assert_no_job()
+
+    async def test_preview_waits_for_a_tap_heard_after_review_was_pressed(self):
+        del self.runtime.native_observations[40001]
+
+        async def tap():
+            await asyncio.sleep(0.25)
+            self.runtime.native_observations[40001] = ({'target': 291, 'sequence': 11,
+                'target_generation': 2, 'payload': '000a012300ff00000000'}, 10)
+
+        tapping = asyncio.create_task(tap())
+        response = await asyncio.wait_for(self.preview({'target': 40001, 'mode': 'native',
+                                                         'group': 293, 'wait_ms': 5000}), 3)
+        await tapping
+        self.assertEqual(response.status, 200)
+        review = await response.json()
+        self.assertEqual(review['baseline'], {'target': 291, 'observed_ms': 10, 'target_generation': 2})
+        await self.assert_no_job()
+
+    async def test_preview_wait_ends_with_a_plain_reason_when_no_tap_arrives(self):
+        del self.runtime.native_observations[40001]
+        started = asyncio.get_running_loop().time()
+        response = await self.preview({'target': 40001, 'mode': 'native', 'group': 293, 'wait_ms': 300})
+        self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 0.29)
+        self.assertEqual(response.status, 400)
+        self.assertIn('No tap was heard within 1 second.', (await response.json())['message'])
+        await self.assert_no_job()
+
+    async def test_preview_wait_does_not_delay_other_refusals_or_accept_bad_waits(self):
+        response = await asyncio.wait_for(self.preview({'target': 40001, 'mode': 'native',
+                                                        'group': 999, 'wait_ms': 20000}), 2)
+        self.assertEqual(response.status, 400)
+        self.assertEqual((await response.json())['message'],
+                         'That lighting group no longer exists. Choose another group.')
+        for wait in (True, -1, 20001, '5', 1.5, None):
+            with self.subTest(wait=wait):
+                body = {'target': 40001, 'mode': 'native', 'group': 293, 'wait_ms': wait}
+                self.assertEqual((await self.preview(body)).status, 400)
+        # A fresh tap needs no waiting.
+        response = await asyncio.wait_for(self.preview({'target': 40001, 'mode': 'ha', 'wait_ms': 20000}), 2)
+        self.assertEqual(response.status, 200)
+        await self.assert_no_job()
 
     async def test_exact_preview_fields_and_mode_specific_group_requirements(self):
         invalid = [[], {}, {'target': 40001}, {'target': True, 'mode': 'ha'},

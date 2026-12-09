@@ -9,7 +9,7 @@ import math
 
 from .accessory import AccessoryOnboarding
 from .errors import OperationNotStarted
-from .lifecycle import reload_inventory
+from .lifecycle import reload_inventory, publication_failed
 from .protocol import decode_controller, integer
 
 
@@ -243,7 +243,8 @@ class AnyplaceOnboarding(AccessoryOnboarding):
         except Exception:
             # Acceptance is already durable. A publication/storage refresh
             # failure must never turn it into another assignment opportunity.
-            r.last_error = 'Anyplace acceptance is saved; publication refresh needs review'
+            r.last_error = 'Anyplace acceptance is saved; the bridge retries the publication refresh'
+            publication_failed(r)
             self.progress[target] = 'needs_review'
             return dict(result, ready=False, publication_pending=True, requires_review=True)
         self.progress[target] = 'complete'

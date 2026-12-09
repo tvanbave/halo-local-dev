@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from .protocol import integer, model_command
 from .bridge import LIGHTS
 from .errors import OperationNotStarted
+from .runtime import _ReplyTimeout
 
 MEMBERSHIP_SCHEMAS = {93: 'rl4-groups-v1', 134: 'a19-groups-v1'}
 
@@ -17,6 +18,14 @@ _READ_ONLY = object()
 # The ESP membership state machine waits at least 150 ms after a reply before
 # dispatching its next query. A successful GATT write is not device readiness.
 _MEMBERSHIP_GAP_SECONDS = 0.150
+# Neither the ESP bridge nor other open implementations publish a settle time after
+# INSERT/DELETE. The open Python avionmesh tool waits up to 2 s for the light's reply
+# before reading again. A reply (any status) only shortens the wait and is recorded;
+# a missing reply is not a failure, and the setter is never resent.
+_SETTER_REPLY_SECONDS = 2.0
+# Reads continue only until two consecutive complete rounds agree. This lets a light
+# finish storing a change; it never resends a setter. Missing replies still stop.
+_MAX_READ_ROUNDS = 4
 _ADMISSION_WAIT_SECONDS = 10
 
 
@@ -134,13 +143,22 @@ class Membership:
                     raise ValueError('Invalid or duplicate physical group')
                 if group:
                     members.add(group)
-            if len(members) != used:
-                raise ValueError('Incomplete group table')
-            return {'used': used, 'capacity': capacity, 'groups': sorted(members)}
-        first, second = await round_(), await round_()
-        if generation != r.generation or first != second:
-            raise RuntimeError('Membership table changed across reads or sessions')
-        return second
+            # A table still being stored can count a group its slots do not show yet.
+            return {'used': used, 'capacity': capacity, 'groups': sorted(members)} if len(members) == used else None
+        previous, rounds = None, 0
+        while True:
+            current = await round_()
+            rounds += 1
+            cursor['rounds'] = rounds
+            if generation != r.generation:
+                raise RuntimeError('Membership table changed across sessions')
+            if current is not None and current == previous:
+                return current
+            if rounds >= _MAX_READ_ROUNDS:
+                if current is None:
+                    raise ValueError('Incomplete group table')
+                raise RuntimeError('Membership table did not settle across reads')
+            previous = current
 
     async def read(self, target):
         self._validate(target)
@@ -149,7 +167,7 @@ class Membership:
             table = await self._verified_table(target, self.runtime.generation)
             return {'target': target, 'table': table, 'metadata_changed': False}
 
-    def _save_observation(self, target, group, desired, table, baseline, identifier=None):
+    def _save_observation(self, target, group, desired, table, baseline, identifier=None, evidence=None):
         r = self.runtime
         observed = group in table['groups']
         if identifier:
@@ -169,7 +187,7 @@ class Membership:
             r.store.set('inventory', data)
             if identifier:
                 journal = next(j for j in r.store.journals() if j['id'] == identifier)
-                detail = dict(journal['detail'], observed_table=table, desired_matched=observed == desired)
+                detail = dict(journal['detail'], **(evidence or {}), observed_table=table, desired_matched=observed == desired)
                 if journal['status'] not in ('attempted', 'uncertain'):
                     raise RuntimeError('Transaction changed during verification')
                 changed = r.store.db.execute(
@@ -185,6 +203,8 @@ class Membership:
             r.publish_groups()
         except Exception:
             # Publication failure cannot undo a verified, durably committed row.
+            from .lifecycle import publication_failed
+            publication_failed(r)
             result.update(publication_pending=True, requires_review=True)
         return result
 
@@ -212,15 +232,32 @@ class Membership:
             generation = r.generation
             r.emit(r.discovery())
             phase = 'membership_submission'
-            await r.send(model_command(target, 2 if member else 5, 3, group.to_bytes(2, 'big') + b'\0'), generation=generation)
+            verb = 2 if member else 5
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            setter_reply = {'code': None, 'elapsed_ms': None}
+            try:
+                # Subscribed before transmission. Only the reply wait may expire;
+                # a transport failure still leaves the receipt uncertain.
+                reply = await r.exchange(
+                    model_command(target, verb, 3, group.to_bytes(2, 'big') + b'\0'),
+                    lambda p: (p.crypto_source == target and p.opcode == 115 and p.sequence > cursor['sequence']
+                               and 3 <= len(p.payload) <= 6 and p.payload[:2] == bytes([verb, 3])),
+                    timeout=_SETTER_REPLY_SECONDS, generation=generation)
+                cursor['sequence'] = reply.sequence
+                setter_reply = {'code': reply.payload[-1], 'elapsed_ms': round((loop.time() - started) * 1000)}
+            except _ReplyTimeout:
+                pass
             # Let the device process/persist the one setter before requesting its
             # table. This is a delay, never permission to resend the command.
             phase = 'postwrite_settle'
             await asyncio.sleep(_MEMBERSHIP_GAP_SECONDS)
             phase = 'postwrite_readback'
+            cursor['rounds'] = 0
             after = await self._verified_table(target, generation, cursor)
             phase = 'save_observation'
-            return self._save_observation(target, group, member, after, baseline, identifier)
+            return self._save_observation(target, group, member, after, baseline, identifier,
+                                          {'setter_reply': setter_reply, 'postwrite_read_rounds': cursor['rounds']})
         except BaseException as error:
             if next(j for j in r.store.journals() if j['id'] == identifier)['status'] == 'attempted':
                 r.store.transition(identifier, 'attempted', 'uncertain')
@@ -235,6 +272,8 @@ class Membership:
                                          'runtime_error' if isinstance(error, RuntimeError) else 'internal_error',
                                'session_changed': generation != r.generation,
                                'mesh_ready': bool(r.mesh_ready and r.transport.ready)}
+                    if phase == 'postwrite_readback':
+                        failure['read_rounds'] = cursor.get('rounds', 0)
                     detail = dict(receipt['detail'], verification_failure=failure)
                     r.store.db.execute('UPDATE journals SET detail=? WHERE id=? AND status=?',
                                        (json.dumps(detail), identifier, 'uncertain'))

@@ -7,10 +7,19 @@ import math
 from .association import uuid_hash
 from .bridge import LIGHTS
 from .protocol import decode_controller, integer, ping_command, ping_match
-from .lifecycle import reload_inventory
+from .lifecycle import reload_inventory, publication_failed
+from .errors import OperationNotStarted
 
 
 ACCESSORY_PROGRAMMING = ('accessory_setup', 'accessory_native_setup', 'dimmer_edit')
+
+
+def never_sent(journal):
+    """A closed attempt that assigned nothing. It never blocks a new setup."""
+    detail = journal.get('detail', {})
+    return (journal.get('status') == 'cancelled' and isinstance(detail, dict)
+            and detail.get('dispatch_not_started') is True and detail.get('assignment_attempted') is not True
+            and 'observed' not in detail)
 
 
 def fresh_native_claim(target, journals, retired_claims=(), retired_addresses=(), *, receipt=None):
@@ -39,7 +48,8 @@ def fresh_native_claim(target, journals, retired_claims=(), retired_addresses=()
            (j.get('detail', {}).get('uuid') == identity
             or j.get('detail', {}).get('uuid_hash') == detail['uuid_hash']) for j in journals):
         raise ValueError('Accessory identity has another retained claim')
-    prior = [j for j in journals if j['target'] == target and j['kind'] in ACCESSORY_PROGRAMMING]
+    prior = [j for j in journals if j['target'] == target and j['kind'] in ACCESSORY_PROGRAMMING
+             and not never_sent(j)]
     if prior != ([receipt] if receipt is not None else []):
         raise ValueError('Fresh retained claim required; enrollment cannot repeat')
     return claim
@@ -122,7 +132,8 @@ class AccessoryOnboarding:
             raise RuntimeError('Mesh busy or an operation needs reconciliation')
         claim = next((j for j in r.store.journals() if j['kind']=='claim' and j['target']==target
                       and j['status']=='verified' and j['id'] not in r.store.get('retired_claims',[])),None)
-        if claim is None or claim['detail'].get('product_id') != 91 or any(j['kind'] in ACCESSORY_PROGRAMMING and j['target']==target for j in r.store.journals()):
+        if claim is None or claim['detail'].get('product_id') != 91 or any(j['kind'] in ACCESSORY_PROGRAMMING and j['target']==target
+                                                                         and not never_sent(j) for j in r.store.journals()):
             raise ValueError('Fresh retained claim required; enrollment cannot repeat')
         async with r.operation:
             data = copy.deepcopy(r.store.inventory())
@@ -157,7 +168,20 @@ class AccessoryOnboarding:
                 command = target.to_bytes(2,'little') + b'\x73\x00\x1b\0\0' + bytes([generation]) + group.to_bytes(2,'big') + b'\x01\0\0'
                 detail['observed'] = await self.observe_native(identifier,dispatch=command,timeout=timeout)
                 return self.accept(identifier,detail)
-            except BaseException:
+            except BaseException as error:
+                try:
+                    accepted = self.receipt(identifier)['status'] == 'verified'
+                except Exception:
+                    accepted = False
+                if accepted:
+                    raise
+                if not detail['assignment_attempted']:
+                    # Only the identity ping went out: close the attempt so setup can start again.
+                    detail['dispatch_not_started'] = True
+                    self.save(identifier,detail,'cancelled')
+                    if isinstance(error, asyncio.TimeoutError):
+                        raise OperationNotStarted('controller_not_answering') from error
+                    raise
                 try:
                     self.save(identifier,detail,'uncertain')
                 finally:
@@ -263,7 +287,7 @@ class AccessoryOnboarding:
                 admit()
                 detail['observed'] = observed
                 return self._accept_native(identifier, detail)
-            except BaseException:
+            except BaseException as error:
                 # Once acceptance commits, publication failures cannot turn a
                 # verified setter into another uncertain programming attempt.
                 try:
@@ -272,8 +296,15 @@ class AccessoryOnboarding:
                     accepted = False
                 if accepted:
                     raise
+                if not detail['assignment_attempted']:
+                    # Only the identity ping went out: close the attempt so setup can start again.
+                    detail['dispatch_not_started'] = True
+                    self.save(identifier, detail, 'cancelled')
+                    if isinstance(error, asyncio.TimeoutError):
+                        raise OperationNotStarted('controller_not_answering') from error
+                    raise
                 try:
-                    self.save(identifier, detail, 'uncertain' if detail['assignment_attempted'] else 'cancelled')
+                    self.save(identifier, detail, 'uncertain')
                 finally:
                     try:
                         await r.transport.disconnect()
@@ -307,6 +338,7 @@ class AccessoryOnboarding:
             r.core.controllers.baselines.pop(journal['target'], None)
             r.emit(r.discovery())
         except Exception:
+            publication_failed(r)
             result['publication_refresh_pending'] = True
         return result
 
@@ -324,9 +356,15 @@ class AccessoryOnboarding:
             r.store.set('inventory',data)
             r.store.set('local_modes',[i for i in r.store.get('local_modes',[]) if i != j['target']])
             self.save(identifier,detail,'verified')
-        reload_inventory(r)
-        return {'transaction':identifier,'ready':True,'native_behavior_observed':True,
-                'assignment_read_back':False,'original_assignment':'unknown'}
+        result = {'transaction':identifier,'ready':True,'native_behavior_observed':True,
+                  'assignment_read_back':False,'original_assignment':'unknown'}
+        try:
+            reload_inventory(r)
+        except Exception:
+            # The setup is saved as verified; a refresh failure never reopens it.
+            publication_failed(r)
+            result['publication_refresh_pending'] = True
+        return result
 
     async def reconcile(self, identifier, *, timeout=120):
         r = self.runtime

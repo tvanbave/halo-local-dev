@@ -152,6 +152,13 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   state.current=first;state.fallback=true;
   await p.evaluate(()=>{S.status.relay_scan_number=2;render();});
   await p.getByText('Current relay: Theatre 1 (automatic fallback)').waitFor();
+  // A preferred light that accepted commands but passed nothing back is named, with when it is tried again.
+  state.last_switch={from:other,at:1700000100,unanswered_writes:3,silent_seconds:60,skipped_until:1700001900};
+  state.candidates[1].skipped_until=1700001900;
+  await p.evaluate(()=>{S.status.relay_scan_number=3;render();});
+  await p.getByText(/Current relay: Theatre 1 \(automatic fallback\)\. Switched away from Hall lamp at .* because it accepted commands but passed nothing back/).waitFor();
+  assert.match(await p.locator('#relayList li').filter({hasText:'Hall lamp'}).textContent(),/Passed nothing back while connected · used only as a last resort until /);
+  assert.equal(await p.locator('#relayList li').filter({hasText:'Theatre 1'}).getByText(/last resort/).count(),0);
   await p.getByLabel('Relay selection').selectOption('automatic');
   await p.getByRole('button',{name:'Save preference'}).click();
   await p.getByText('Preference saved for the next connection.').waitFor();

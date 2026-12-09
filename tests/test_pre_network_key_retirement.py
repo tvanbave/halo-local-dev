@@ -56,7 +56,8 @@ class PreNetworkKeyProfileTests(unittest.TestCase):
         advice = recovery_advice(receipt('device_id', 10))
         self.assertEqual(advice['actions'], ['retire_pre_network_key_claim'])
         self.assertIs(advice['retry_allowed'], False)
-        self.assertEqual(recovery_advice(receipt('network_key', 11))['actions'], [])
+        # The key may have been sent: only the owner's reset can clear it.
+        self.assertEqual(recovery_advice(receipt('network_key', 11))['actions'], ['verify_claim_owner_reset'])
 
 
 class PreNetworkKeyRetirementTests(unittest.IsolatedAsyncioTestCase):
@@ -135,7 +136,7 @@ class PreNetworkKeyRetirementTests(unittest.IsolatedAsyncioTestCase):
     async def test_lost_network_key_reply_stays_excluded(self):
         failed = await self.failed_claim(12, chunk=0)
         self.assertEqual(failed['detail']['association_phase'], 'network_key')
-        self.assertEqual(recovery_advice(failed)['actions'], [])
+        self.assertEqual(recovery_advice(failed)['actions'], ['verify_claim_owner_reset'])
         before = len(self.transport.frames)
         with self.assertRaises(ValueError):
             await self.claims.reconcile_pre_key(failed['id'])

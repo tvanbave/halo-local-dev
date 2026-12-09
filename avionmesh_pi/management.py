@@ -5,7 +5,8 @@ from .migration import canonical_digest
 from .protocol import integer
 from .membership import MEMBERSHIP_SCHEMAS
 from .identity import (wired_reset_profile, bootstrap_reset_profile, pre_key_claim_profile, rl4_public_key_claim_profile, a19_pre_address_claim_profile,
-                       rl4_pre_network_key_claim_profile)
+                       anyplace_public_key_claim_profile, rl4_pre_network_key_claim_profile,
+                       anyplace_pre_network_key_claim_profile, no_key_claim_profile, owner_reset_claim_profile)
 
 
 def revision(store):
@@ -81,13 +82,23 @@ def recovery_advice(journal):
         return {'actions':['cancel_unattempted'],'reason':'no_dispatch_attempt_recorded'}
     if pre_key_claim_profile(journal):
         return {'actions':['retire_pre_key_claim'],'reason':'Only initial association request submitted; verify fresh exact unpaired UUID, retain receipt/address, never auto-retry'}
-    if rl4_public_key_claim_profile(journal) or a19_pre_address_claim_profile(journal):
+    if (rl4_public_key_claim_profile(journal) or a19_pre_address_claim_profile(journal)
+            or anyplace_public_key_claim_profile(journal)):
         return {'actions':['retire_pre_key_claim'],
                 'reason':'Pairing stopped before address or network key submission; require isolated worker and fresh exact unpaired evidence, retain receipt/address, never auto-retry',
                 'retry_allowed':False, 'physical_reset_verified':False}
-    if rl4_pre_network_key_claim_profile(journal):
+    if rl4_pre_network_key_claim_profile(journal) or anyplace_pre_network_key_claim_profile(journal):
         return {'actions':['retire_pre_network_key_claim'],
                 'reason':'Stopped after the proposed address but before the network key; require isolated worker and fresh exact unpaired evidence, permanently retire the address, never auto-retry',
+                'retry_allowed':False, 'physical_reset_verified':False}
+    if no_key_claim_profile(journal):
+        # The same rule for every pairable model: no network key could have been sent.
+        if journal['detail']['association_phase'] in ('confirm', 'random', 'device_id'):
+            return {'actions':['retire_pre_network_key_claim'],
+                    'reason':'Stopped after the proposed address but before the network key; require isolated worker and fresh exact unpaired evidence, permanently retire the address, never auto-retry',
+                    'retry_allowed':False, 'physical_reset_verified':False}
+        return {'actions':['retire_pre_key_claim'],
+                'reason':'Pairing stopped before address or network key submission; require isolated worker and fresh exact unpaired evidence, retain receipt/address, never auto-retry',
                 'retry_allowed':False, 'physical_reset_verified':False}
     if kind=='group_membership' and journal['detail'].get('readback_schema') in MEMBERSHIP_SCHEMAS.values():
         return {'actions':['reconcile'],'reason':'read_only_membership_verification','retry_allowed':False}
@@ -112,8 +123,14 @@ def recovery_advice(journal):
             actions.insert(0,'reconcile_claim')
         return {'actions':actions,'reason':'fresh_proof_required; no association retry','retry_allowed':False}
     if kind=='claim' and journal['detail'].get('association_complete') is True and journal['detail'].get('inventory_complete') is True:
-        return {'actions':['reconcile_claim'],'reason':'authenticate_reserved_address_after_uncertain_association',
+        # If the device never answers, the owner can reset it and let the bridge confirm that instead.
+        return {'actions':['reconcile_claim'] + (['verify_claim_owner_reset'] if owner_reset_claim_profile(journal) else []),
+                'reason':'authenticate_reserved_address_after_uncertain_association',
                 'no_proof_action':'retain_quarantine_and_address; do not retry association'}
+    if owner_reset_claim_profile(journal):
+        # The network key may have been sent, or the receipt cannot prove what was sent.
+        return {'actions':['verify_claim_owner_reset'],'reason':'fresh_proof_required; no association retry',
+                'retry_allowed':False}
     if kind == 'keypad_setup' and state == 'uncertain':
         detail = journal['detail']
         planned, attempted = detail.get('planned'), detail.get('attempted')
@@ -129,7 +146,8 @@ def recovery_advice(journal):
         if kind=='keypad_edit' and journal['detail'].get('delete_checkpoint') and journal['detail'].get('stages')==['delete']:
             actions.append('resume_unattempted_insertion')
         if kind=='accessory_setup' and journal['target']!=32898:actions.append('observe_owner_reset')
-        if kind=='dimmer_edit':actions.append('accept_fresh_observation')
+        # A managed dimmer change finishes on its own when the check sees the test tap reach the new destination.
+        if kind=='dimmer_edit' and journal['detail'].get('control_schema')!='dimmer-control-v1':actions.append('accept_fresh_observation')
         return {'actions':actions,'reason':'evidence_required; ambiguous writes are not retried'}
     return {'actions':[],'reason':'no_qualified_recovery_path'}
 

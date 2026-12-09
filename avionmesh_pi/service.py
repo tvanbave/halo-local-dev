@@ -320,7 +320,7 @@ async def _serve_once(config, restart, restart_event):
             await asyncio.sleep(0.5)  # permit the accepted HTTP response to flush
             raise _RestoreRestart()
         tasks = [asyncio.create_task(runtime.bluetooth_loop()), asyncio.create_task(settings.run()),
-                 asyncio.create_task(restore_requested())]
+                 asyncio.create_task(restore_requested()), asyncio.create_task(runtime.publication_loop())]
         # Existing opt-out remains quiet unless refresh is explicitly enabled.
         refresh = runtime.capabilities.get('observation_refresh',
             runtime.capabilities.get('startup_light_read') is not False)

@@ -307,7 +307,8 @@ window.BridgeSettings = (() => {
       '</strong> · ' + escape(row.address) +
       (row.identity === 'observed' ? '<br>Identified while connected as the relay' : '') + '<br>Direct signal: ' +
       (row.rssi == null ? 'No signal reading yet' : escape(row.rssi)+' dBm · '+escape(sampleTime(row.seen_at)) +
-      (row.latest ? '' : ' · Not seen in latest scan')) + '<br>Mesh: ' + meshReport(row) + '</li>').join('');
+      (row.latest ? '' : ' · Not seen in latest scan')) + '<br>Mesh: ' + meshReport(row) +
+      (row.skipped_until ? '<br>Passed nothing back while connected · used only as a last resort until ' + escape(sampleTime(row.skipped_until)) : '') + '</li>').join('');
     if (list._relayMarkup !== html) { list.innerHTML = html; list._relayMarkup = html; }
   }
   function updateRelayReadings() {
@@ -328,8 +329,11 @@ window.BridgeSettings = (() => {
     relay = value;
     const rows = [...value.candidates].sort((a,b) => (a.name || a.address).localeCompare(b.name || b.address, undefined, {numeric:true}));
     const connected = [...rows, ...(value.controllers || [])].find(row => row.address === value.current);
-    message('relayCurrent', connected ? 'Current relay: ' + (connected.name || connected.address) +
-      (value.fallback ? ' (automatic fallback)' : '') : 'Bluetooth relay disconnected');
+    const moved = value.last_switch && [...rows, ...(value.controllers || [])].find(row => row.address === value.last_switch.from);
+    message('relayCurrent', (connected ? 'Current relay: ' + (connected.name || connected.address) +
+      (value.fallback ? ' (automatic fallback)' : '') : 'Bluetooth relay disconnected') +
+      (value.last_switch ? '. Switched away from ' + (moved?.name || value.last_switch.from) + ' at ' +
+        sampleTime(value.last_switch.at) + ' because it accepted commands but passed nothing back' : ''));
     field('relayControls').hidden = !value.configurable;
     const select = field('relayLight'), options = rows.filter(row => row.device_id !== null);
     const optionsHtml = '<option value="">Choose a paired light</option>' + options.map(row =>

@@ -15,7 +15,7 @@ const OPS_STATUS = {prepared:'Prepared, nothing sent', attempted:'Started, not f
 const OPS_REASONS = {
   partial_keypad_setup_read_or_continue:'Read and close keeps assignments already stored, using two complete reads and no writes. Continue setup is a separate action that may program untried buttons.',
   imported_removal_owner_confirmation:'This light came from a cloud import, so its original hardware identity was not retained. Check for newly unpaired lights, then confirm which one is the light you saw reset. The removal command is never sent again.',
-  removal_publication_pending:'Removal is confirmed and the address is retired. Refresh the bridge’s publication state; this sends no removal request.',
+  removal_publication_pending:'Removal is confirmed and the address is retired. The bridge refreshes Home Assistant on its own; you can also retry now. This sends no removal request.',
   no_dispatch_attempt_recorded:'Nothing was sent for this operation. It can be closed safely.',
   terminal_receipt_retained:'Finished. The record is kept for history.',
   read_only_membership_verification:'The bridge can read the light\'s group list back to see what was stored.',
@@ -28,8 +28,9 @@ const OPS_REASONS = {
   review_anyplace_attempt_state:'This Anyplace setup record needs a closer look before anything else is tried.',
   no_qualified_recovery_path:'There is no safe automatic check for this one yet.'};
 const OPS_STEP_REASONS = {
-  retire_pre_key_claim:'Pairing stopped before the bridge sent this light an address or network key, so it cannot have joined. The bridge can confirm it still shows as unpaired.',
-  retire_pre_network_key_claim:'Pairing stopped after an address was proposed but before the network key, so the light cannot have joined. The bridge can confirm it shows as unpaired again.'};
+  retire_pre_key_claim:'Pairing stopped before the bridge sent an address or network key, so the device cannot have joined. The bridge can confirm it still shows as unpaired.',
+  verify_claim_owner_reset:'Pairing stopped after the bridge may have sent this mesh’s key, so the device must be reset by hand. The bridge then confirms it shows as unpaired.',
+  retire_pre_network_key_claim:'Pairing stopped after an address was proposed but before the network key, so the device cannot have joined. The bridge can confirm it shows as unpaired again.'};
 const OPS_ACTIONS = {
   resolve_keypad_setup:{label:'Read and close partial setup', path:'/api/keypad/resolve-setup', partialResolution:true,
     confirm:t => `Read and close partial setup on ${opsDeviceName(t)}? The bridge takes two complete button readings and keeps assignments already stored. It sends no button changes, does not reset the keypad, and does not resume setup automatically. Home Assistant sharing stays unchanged and reserved targets are kept.${t.detail?.product_id === 126 ? ' Wait for each wake prompt, then press the bottom Power/Off button once.' : ''}`},
@@ -37,28 +38,41 @@ const OPS_ACTIONS = {
     confirm:() => 'Refresh publication after this confirmed removal? This does not scan, reset, pair or send removal again.'},
   cancel_unattempted:{label:'Close it (nothing was sent)', path:'/api/cancel',
     confirm:() => 'Close this operation? Nothing was sent to the device, so nothing changes on it.'},
-  reconcile:{label:'Check what happened', path:'/api/reconcile',
-    confirm:t => t.kind === 'claim' && [81,126].includes(t.detail?.product_id) ? opsClaimConfirmation(t) : t.kind === 'keypad_setup'
+  reconcile:{label:t => opsTapFinish(t) ? 'Finish with a test tap' : 'Check what happened',
+    path:'/api/reconcile',
+    confirm:t => opsTapFinish(t)
+      ? `${opsTapPrompt(t)} If the tap goes to the new destination, setup is finished. Nothing is sent to the dimmer again.`
+      : t.kind === 'claim' && [81,126].includes(t.detail?.product_id) ? opsClaimConfirmation(t) : t.kind === 'keypad_setup'
       ? `Continue Home Assistant setup on ${opsDeviceName(t)}? The bridge reads the buttons first, then may write buttons it has not tried yet. A button with an unknown outcome is never written again.`
       : `Check ${opsDeviceName(t)} now? This only reads or observes. It does not send the change again.`},
   reconcile_claim:{label:'Check whether pairing finished', path:'/api/reconcile',
     confirm:t => [81,126].includes(t.detail?.product_id) ? opsClaimConfirmation(t) : `Check whether ${opsDeviceName(t)} answers at its new address? This does not pair or reset anything.`},
   resume_unattempted_insertion:{label:'Finish the button change', path:'/api/keypad/resume',
     confirm:t => `Finish the change on ${opsDeviceName(t)}? The old assignment was removed and verified, and the new one was never sent. This writes the new assignment once and reads it back.`},
-  retire_pre_key_claim:{label:'Confirm the light is still unpaired', path:'/api/claim/pre-key-retire', retire:true,
-    confirm:() => 'This pairing stopped before the bridge sent an address or network key. Check that this exact light still shows as unpaired and set the failed address aside for good? This does not reset, pair or retry the light.'},
-  retire_pre_network_key_claim:{label:'Confirm the light is unpaired again', path:'/api/claim/pre-key-retire', retire:true,
-    confirm:t => `This pairing stopped after the bridge proposed address ${t.target} but before the network key, so the light cannot have joined. Check that this exact light shows as unpaired again and retire that address for good? This does not reset, pair or retry the light.`},
+  retire_pre_key_claim:{label:t => `Confirm the ${opsNoun(t)} is still unpaired`,
+    path:'/api/claim/pre-key-retire', retire:true,
+    confirm:t => `This pairing stopped before the bridge sent an address or network key, so the ${opsNoun(t)} cannot have joined. ${opsLook(t)} and then sets the failed address aside for good. This does not reset, pair or retry the ${opsNoun(t)}.`},
+  retire_pre_network_key_claim:{label:t => `Confirm the ${opsNoun(t)} is unpaired again`,
+    path:'/api/claim/pre-key-retire', retire:true,
+    confirm:t => `This pairing stopped after the bridge proposed address ${t.target} but before the network key, so the ${opsNoun(t)} cannot have joined. ${opsLook(t)} and then retires address ${t.target} for good. This does not reset, pair or retry the ${opsNoun(t)}.`},
   verify_bootstrap_owner_reset:{label:'I reset the first light: verify it', path:'/api/claim/reset-reconcile', ownerReset:true,
     confirm:() => 'Have you physically reset the first light yourself? This checks that it shows as unpaired and retires the failed address. It does not reset or pair anything.'},
-  verify_claim_owner_reset:{label:'I reset the controller: verify it', path:'/api/claim/reset-reconcile', ownerReset:true,
-    confirm:() => 'Have you physically reset this exact wired controller yourself? This checks that it shows as unpaired and retires the failed address. It does not retry pairing.'},
+  verify_claim_owner_reset:{label:t => `I reset the ${opsNoun(t)}: verify it`, path:'/api/claim/reset-reconcile', ownerReset:true,
+    confirm:t => `Have you factory-reset this exact ${opsNoun(t)} yourself? The bridge may have sent it this mesh's key, so only a reset clears it. ${opsLook(t)} and then retires address ${t.target} for good. It does not reset the ${opsNoun(t)} or retry pairing.`},
   observe_owner_reset:{label:'I reset the device: verify it', path:'/api/reset-reconcile', ownerReset:true,
     confirm:() => 'Have you physically reset this exact device yourself? This only looks for it as unpaired. It sends no reset.'},
   accept_fresh_observation:{label:'Accept what the dimmer does now', path:'/api/dimmer/accept',
     confirm:t => `Accept the behaviour just observed from ${opsDeviceName(t)}? This records what was seen. It is not a read of the stored setting.`}};
 
 function opsDeviceName(t) { const d = typeof dev === 'function' ? dev(t.target) : null; return d ? `${d.name} (#${t.target})` : `device #${t.target}`; }
+// Every model is handled the same way; battery devices are found only while awake.
+const opsBattery = t => t?.kind === 'claim' && [81,126].includes(t.detail?.product_id);
+const opsNoun = t => ({81:'dimmer', 91:'dimmer', 126:'keypad', 127:'keypad'})[t?.detail?.product_id] || 'light';
+const opsWakeButton = t => t?.detail?.product_id === 126 ? 'bottom Power/Off button' : 'small Wake-Up button on the bottom';
+const opsLook = t => opsBattery(t)
+  ? `Right after you continue, press the ${opsWakeButton(t)} of this ${opsNoun(t)} once; the bridge looks for it as unpaired for 15 seconds`
+  : `The bridge checks that this exact ${opsNoun(t)} shows as unpaired`;
+const opsActionLabel = (a, t) => typeof OPS_ACTIONS[a].label === 'function' ? OPS_ACTIONS[a].label(t) : OPS_ACTIONS[a].label;
 function opsClaimConfirmation(t) {
   const wake = t.detail.product_id === 126 ? 'bottom Power/Off button' : 'small Wake-Up button on the bottom';
   return `Check whether pairing finished for ${opsDeviceName(t)}? Wait for the wake prompt on this page before pressing its ${wake} once. Verification can wait up to two minutes for a wake. This checks the existing pairing; it does not pair or reset anything.`;
@@ -130,21 +144,29 @@ function opsOutcome(t, action, result) {
     review:result.publication_pending === true || result.requires_review === true,
     text:'Removal completed using your confirmation and a fresh unpaired-device check.' + (result.publication_pending ? ' Publication cleanup still needs review.' : ' The device is no longer listed on this bridge.')};
   if (result.removed === true) return result.publication_pending || result.requires_review
-    ? {review:true, text:'Removal is confirmed and the address is retired. Bridge publication cleanup still needs review; no removal request is repeated.'}
+    ? {review:false, text:'Removal is confirmed and the address is retired. The bridge finishes the Home Assistant cleanup on its own; no removal request is repeated.'}
     : {text:'Removal is confirmed and bridge publication cleanup is complete. No removal request was repeated.'};
   if (action.retire) {
+    if (result.retired === false && result.reset_verified === false && result.association_retried === false)
+      return {review:true, text:`The bridge did not see this ${opsNoun(t)} as unpaired, so nothing was changed or sent. ${opsBattery(t) ? `Try again and press its ${opsWakeButton(t)} once right after you continue.` : 'Make sure it is powered and nearby, then try again.'}`};
     if (result.retired !== true || result.pre_key_retired !== true || result.address_retired !== true ||
         result.association_retried !== false || result.automatic_reclaim !== false)
-      return {review:true, text:'Safe recovery is not confirmed. Keep this record and do not reset or pair this light again yet.'};
+      return {review:true, text:`Safe recovery is not confirmed. Keep this record and do not reset or pair this ${opsNoun(t)} again yet.`};
     if (result.requires_review || result.publication_pending)
       return {review:true, text:'The failed attempt and its address are safely set aside, but the bridge still needs a review before another pairing. No reset or pairing was sent.'};
-    return {text:'Cleared. The record and the failed address are kept. No reset or pairing was sent; add the light again when ready.'};
+    return {text:`Cleared. The record and the failed address are kept. No reset or pairing was sent; add the ${opsNoun(t)} again when ready.`};
+  }
+  if (action.ownerReset && t.kind === 'claim') {
+    if (result.retired === true && result.reset_verified === true && result.association_retried === false)
+      return {review:result.requires_review === true || result.publication_pending === true,
+        text:`Cleared. The bridge saw the ${opsNoun(t)} unpaired after your reset, and address ${t.target} is retired for good. Add it again when ready.`};
+    return {review:true, text:`The bridge did not see this ${opsNoun(t)} as unpaired, so nothing was changed. Make sure it was reset${opsBattery(t) ? ` and press its ${opsWakeButton(t)} once right after you continue` : ' and is powered'}, then try again.`};
   }
   if (t.kind === 'claim' && result.verified === true) {
     const added = result.associated === true && result.device_id === t.target;
     const pending = result.publication_pending === true || result.requires_review === true;
-    return {review:pending, text:'Pairing verified. ' + (added ? 'The device was added to the bridge. ' : 'Refresh the device list to check its entry. ') +
-      (pending ? 'Publication still needs review. ' : '') + 'Pairing was not repeated.'};
+    return {review:false, text:'Pairing verified. ' + (added ? 'The device was added to the bridge. ' : 'Refresh the device list to check its entry. ') +
+      (pending ? 'The bridge finishes its Home Assistant update on its own. ' : '') + 'Pairing was not repeated.'};
   }
   if (t.kind === 'claim' && (result.verified === false || result.requires_review === true))
     return {review:true, text:'Pairing is still not confirmed. Keep this receipt and review Operations before another check. No pairing or reset was sent.'};
@@ -163,7 +185,9 @@ async function runOperation(id, name) {
   if (!t || !action || !(t.recovery?.actions || []).includes(name) || !opsAllowed() || S.status?.jobs?.[t.target]?.state === 'running') return;
   if (!confirm(action.confirm(t))) return;
   const instance = S.status.instance;
-  Ops.busy = id; Ops.results.set(id, {text:t.kind === 'claim' && [81,126].includes(t.detail?.product_id) ? 'Starting pairing verification. Wait for the wake prompt…' : 'Working…',
+  const tap = name === 'reconcile' && opsTapFinish(t);
+  Ops.busy = id; Ops.results.set(id, {tap, text:tap ? `${opsTapPrompt(t)} Waiting for the tap…` : (action.retire || (action.ownerReset && t.kind === 'claim')) && opsBattery(t) ? `Press the ${opsWakeButton(t)} of the ${opsNoun(t)} once now. Looking for it for up to 15 seconds…`
+    : t.kind === 'claim' && [81,126].includes(t.detail?.product_id) ? 'Starting pairing verification. Wait for the wake prompt…' : 'Working…',
     pending:true, instance, target:t.target, action:name, product:t.detail?.product_id, uuidHash:t.detail?.uuid_hash}); renderSoon();
   try {
     const body = action.ownerReset ? {transaction:id, owner_reset:true} : {transaction:id};
@@ -171,7 +195,8 @@ async function runOperation(id, name) {
     Ops.results.set(id, instance !== S.status.instance
       ? {job:null, pending:false, review:true, target:t.target, instance,
           text:'The bridge restarted during the check. Refresh and review this operation again.'}
-      : {...outcome, pending:!!outcome.job, target:t.target, instance, action:name});
+      : {...outcome, ...(tap && outcome.job ? {text:`${opsTapPrompt(t)} Waiting for the tap…`} : {}),
+          pending:!!outcome.job, target:t.target, instance, action:name, tap});
   } catch (e) {
     const refused = e.details?.operation_started === false || e.status === 501;
     Ops.results.set(id, {review:!refused, text:(refused ? 'Not started. ' : 'The outcome of this step is not confirmed. Nothing is repeated automatically. ') + e.message});
@@ -232,7 +257,9 @@ function settleOperationJobs() {
     } else if (job?.id === r.job && job.state !== 'running') {
       const ok = job.state === 'completed', notStarted = job.state === 'not_started' && job.operation_started === false;
       Object.assign(r, {job:null, pending:false, review:!ok && !notStarted,
-        text:ok ? 'Check finished. See the operation\'s new status below.'
+        text:ok && r.tap ? 'Done. The bridge saw the tap reach the new destination; setup is finished.'
+          : !ok && !notStarted && r.tap ? 'The bridge did not see the tap reach the new destination. Nothing was sent again; try Finish with a test tap once more.'
+          : ok ? 'Check finished. See the operation\'s new status below.'
           : notStarted ? 'Check not started. ' + (job.message || '')
           : 'The check could not confirm the outcome. Nothing was sent again.'});
       if (ok && r.action === 'resolve_keypad_setup') {
@@ -277,12 +304,12 @@ function opsCard(t) {
   const phase = opsKeypadRecoveryProgress(t);
   const reason = OPS_REASONS[t.recovery?.reason] || OPS_STEP_REASONS[actions.find(x => OPS_STEP_REASONS[x])] || t.recovery?.reason || '';
   const buttons = actions.filter(a => OPS_ACTIONS[a]).map(a =>
-    `<button class="btn${a === actions[0] ? ' primary' : ''}" onclick="runOperation('${esc(t.id)}','${a}')" ${allowed ? '' : 'disabled'}>${esc(a === 'reconcile' && t.kind === 'keypad_setup' ? 'Continue setup (may write)' : OPS_ACTIONS[a].label)}</button>`).join('');
+    `<button class="btn${a === actions[0] ? ' primary' : ''}" onclick="runOperation('${esc(t.id)}','${a}')" ${allowed ? '' : 'disabled'}>${esc(a === 'reconcile' && t.kind === 'keypad_setup' ? 'Continue setup (may write)' : opsActionLabel(a, t))}</button>`).join('');
   const unknown = actions.filter(a => !OPS_ACTIONS[a] && a !== 'confirm_imported_removal');
   return `<div class="card ops-card"><h3>${esc(OPS_KINDS[t.kind] || t.kind)} · ${esc(opsDeviceName(t))}</h3>
     <p><span class="badge ${OPS_PENDING.includes(t.status) || removalPublicationPending(t) ? 'warn' : t.status === 'verified' ? 'ok' : ''}">${esc(removalPublicationPending(t) ? 'Removed; publication cleanup pending' : opsPartialClosed(t) ? 'Closed; verified assignments kept' : OPS_STATUS[t.status] || t.status)}</span></p>
     ${reason ? `<p>${esc(reason)}</p>` : ''}
-    ${buttons ? `<div class="row">${buttons}</div>` : OPS_PENDING.includes(t.status) ? '<p class="hint">The bridge offers no safe step for this operation. It stays on record and blocks nothing by itself being listed here.</p>' : ''}
+    ${buttons ? `<div class="row">${buttons}</div>` : OPS_PENDING.includes(t.status) ? '<p class="hint">The bridge offers no safe step for this operation yet. Until it is cleared, pairing and other setup changes wait.</p>' : ''}
     ${importedRemovalConfirmationHtml(t, r, allowed)}
     ${unknown.length ? `<p class="hint">This bridge also lists steps this page does not know: ${esc(unknown.join(', '))}.</p>` : ''}
     ${r || phase ? `<p role="status" aria-live="polite">${r?.pending || phase ? '<span class="pulse"></span> ' : ''}${esc(phase || opsClaimProgress(t, r))}</p>` : ''}
@@ -310,6 +337,28 @@ function viewOperations() {
   <h3 class="ops-h">History (${history.length})</h3>
   ${history.length ? `<p><button class="btn sm" onclick="Ops.showHistory=!Ops.showHistory;renderSoon()">${Ops.showHistory ? 'Hide history' : 'Show history'}</button></p>
     ${Ops.showHistory ? `<div class="cards">${history.slice(0, 60).map(opsCard).join('')}</div>${history.length > 60 ? `<p class="hint">Showing the latest 60 of ${history.length}.</p>` : ''}` : ''}` : '<p class="empty">No finished operations yet.</p>'}`}`;
+}
+// Dimmer setups and changes that only wait for the owner's tap finish the same way for every model.
+const OPS_TAP_KINDS = ['accessory_setup','accessory_native_setup','anyplace_setup'];
+function opsTapFinish(t) {
+  return OPS_TAP_KINDS.includes(t?.kind) || t?.kind === 'dimmer_edit' && t.detail?.control_schema === 'dimmer-control-v1';
+}
+function opsTapPrompt(t) {
+  return t?.detail?.product_id === 81 || t?.kind === 'anyplace_setup'
+    ? 'Press the small Wake-Up button on the bottom of the dimmer once, then tap On once.' : 'Tap On once on the dimmer.';
+}
+// On a device card: finish a waiting dimmer setup in place instead of sending the owner to Operations.
+function opsFinishButton(receipt) {
+  if (!receipt || typeof receipt !== 'string') return opsReviewButton(receipt);
+  settleOperationJobs();
+  const r = Ops.results.get(receipt);
+  return `<button class="btn primary" onclick="finishWithTap(${esc(JSON.stringify(receipt))})" ${r?.pending || !opsAllowed() ? 'disabled' : ''}>Finish with a test tap</button>${r?.text ? `<p role="status" aria-live="polite">${r.pending ? '<span class="pulse"></span> ' : ''}${esc(r.text)}</p>` : ''}`;
+}
+async function finishWithTap(receipt) {
+  if (!Ops.loading) { Ops.list = null; await loadOperations(); }
+  const t = (Ops.list || []).find(x => x.id === receipt);
+  if (!t || !opsTapFinish(t) || !(t.recovery?.actions || []).includes('reconcile')) { reviewOperation(receipt); return; }
+  await runOperation(receipt, 'reconcile');
 }
 function opsReviewButton(receipt) {
   if (!receipt || typeof receipt !== 'string') return `<button class="btn" onclick="go('operations')">Review Operations</button>`;

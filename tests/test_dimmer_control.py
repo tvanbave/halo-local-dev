@@ -124,25 +124,23 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.store.inventory(), self.store.journals(), self.store.get('dimmer_token')), state)
         self.assertEqual(self.transport.frames, [])
 
-    async def test_native_to_native_requires_acceptance_and_preserves_sharing(self):
+    async def test_native_to_native_finishes_on_the_test_tap_and_preserves_sharing(self):
         result = await self.transition('native', 261, accept=False)
         self.assertEqual(len(self.transport.frames), 1)
-        self.assertTrue(result['acceptance_required'])
-        self.assertEqual(self.status()['state'], 'needs_review')
-        self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
-        self.editor.accept_observed(result['transaction'])
+        self.assertFalse(result['acceptance_required'])
+        self.assertTrue(result['accepted_observed_behavior'])
+        self.assertEqual(self.store.journals()[-1]['status'], 'verified')
         self.assertEqual(self.status()['mode'], 'native')
         self.assertEqual(self.status()['group'], 261)
         self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
         self.assertFalse(self.status()['assignment_read_back'])
-
+        # Accepting again (an old page) changes nothing.
+        self.assertTrue(self.editor.accept_observed(result['transaction'])['already_accepted'])
     async def test_native_ha_native_ha_reuses_owned_target_and_keeps_reservation(self):
         first = await self.transition('ha', accept=False)
         ha = first['group']
         self.assertEqual(ha, 24575)
-        self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
-        self.editor.accept_observed(first['transaction'])
-        self.assertTrue(self.store.inventory()['devices'][0]['exposed'])
+        self.assertTrue(self.store.inventory()['devices'][0]['exposed'], 'HA mode shares the dimmer once it finishes')
         self.assertEqual(self.status()['mode'], 'ha')
         original_reservation = copy.deepcopy(next(g for g in self.store.inventory()['groups'] if g['group_id'] == ha))
         self.transport.command(ha)
@@ -155,11 +153,10 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(preview['reuses_ha_target'])
         self.assertEqual(preview['group'], ha)
         result = await self.submit(preview)
-        self.editor.accept_observed(result['transaction'])
+        self.assertTrue(result['accepted_observed_behavior'])
         self.assertEqual(self.status()['mode'], 'ha')
         self.assertEqual(len([g for g in self.store.inventory()['groups'] if g['protected']]), 1)
         self.assertEqual(len(self.transport.frames), 3)
-
     async def test_anyplace_changes_wait_for_one_fresh_wake(self):
         self.anyplace()
         preview = self.editor.preview_configuration(40001, 'native', 261)
@@ -338,13 +335,18 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
         self.assertEqual(len(self.transport.frames), 1)
 
-    async def test_late_changed_behavior_or_destination_cannot_be_accepted(self):
-        result = await self.transition('native', 261, accept=False)
-        self.transport.command(260)
-        with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
+    async def test_a_test_tap_to_another_destination_never_finishes(self):
+        self.transport.native = False
+        preview = self.editor.preview_configuration(40001, 'native', 261)
+        send = self.transport.send
+        async def contradict(frame):
+            await send(frame)
+            self.transport.command(260)  # the dimmer still commands its old group
+        self.transport.send = contradict
+        with self.assertRaises(RuntimeError):
+            await self.submit(preview)
         self.assertEqual(self.store.journals()[-1]['status'], 'uncertain')
-
+        self.assertEqual(len(self.transport.frames), 1)
     async def test_reused_target_requires_exclusive_source_and_retained_keypad_references(self):
         first = await self.transition('ha')
         ha = first['group']
@@ -383,14 +385,12 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_commit_publication_failure_preserves_accepted_mode(self):
         from unittest.mock import patch
-        result = await self.transition('ha', accept=False)
         with patch('avionmesh_pi.dimmer_control.reload_inventory', side_effect=RuntimeError('Synthetic refresh failure')):
-            accepted = self.editor.accept_observed(result['transaction'])
-        self.assertTrue(accepted['publication_refresh_pending'])
+            result = await self.transition('ha', accept=False)
+        self.assertTrue(result['publication_refresh_pending'])
         self.assertEqual(self.store.journals()[-1]['status'], 'verified')
         self.assertEqual(self.status()['mode'], 'ha')
         self.assertEqual(len(self.transport.frames), 1)
-
     async def test_anyplace_wake_expiring_during_sequence_storage_never_dispatches(self):
         self.anyplace()
         preview = self.editor.preview_configuration(40001, 'native', 261)
@@ -427,28 +427,37 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.journals()[-1]['status'], 'uncertain')
         self.assertEqual(len(self.transport.frames), 1)
 
-    async def test_restart_after_observation_requires_fresh_reconciliation_not_acceptance(self):
-        result = await self.transition('ha', accept=False)
+    async def test_restart_before_the_test_tap_finishes_with_a_later_check(self):
+        self.transport.native = False
+        preview = self.editor.preview_configuration(40001, 'ha')
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.submit(preview, timeout=.05)
+        receipt = self.store.journals()[-1]
+        self.assertEqual(receipt['status'], 'uncertain')
+        self.runtime.mesh_ready = self.transport.ready = True
         self.runtime.session()
-        with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
         self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
-        task = asyncio.create_task(self.editor.reconcile(result['transaction'], timeout=1))
+        task = asyncio.create_task(self.editor.reconcile(receipt['id'], timeout=1))
         await asyncio.sleep(0)
-        self.transport.command(result['group'])
-        await task
-        self.editor.accept_observed(result['transaction'])
+        self.transport.command(receipt['detail']['reservation']['group_id'])
+        result = await task
+        self.assertTrue(result['accepted_observed_behavior'])
         self.assertTrue(self.store.inventory()['devices'][0]['exposed'])
-        self.assertEqual(len(self.transport.frames), 1)
-
-    async def test_foreign_reference_after_observation_blocks_acceptance(self):
-        result = await self.transition('ha', accept=False)
-        self.store.set('target_sources', {str(result['group']): [40001, 40099]})
+        self.assertEqual(len(self.transport.frames), 1, 'the check never resends')
+    async def test_foreign_reference_before_the_check_blocks_finishing(self):
+        self.transport.native = False
+        preview = self.editor.preview_configuration(40001, 'ha')
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.submit(preview, timeout=.05)
+        receipt = self.store.journals()[-1]
+        self.runtime.mesh_ready = self.transport.ready = True
+        self.runtime.session()
+        group = receipt['detail']['reservation']['group_id']
+        self.store.set('target_sources', {str(group): [40001, 40099]})
         with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
+            await self.editor.reconcile(receipt['id'], timeout=1)
         self.assertFalse(self.store.inventory()['devices'][0]['exposed'])
         self.assertEqual(self.store.journals()[-1]['status'], 'uncertain')
-
     async def test_history_or_group_change_while_recovery_waits_prevents_acceptance(self):
         self.transport.native = False
         preview = self.editor.preview_configuration(40001, 'native', 261)
@@ -487,21 +496,31 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport.frames, [])
         self.assertEqual(len(self.store.journals()), 1)
 
-    async def test_out_of_range_command_after_observation_prevents_acceptance(self):
-        result = await self.transition('native', 261, accept=False)
-        self.transport.command(0)
-        with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
+    async def test_out_of_range_test_tap_never_finishes(self):
+        self.transport.native = False
+        preview = self.editor.preview_configuration(40001, 'native', 261)
+        send = self.transport.send
+        async def stray(frame):
+            await send(frame)
+            self.transport.command(0)
+        self.transport.send = stray
+        with self.assertRaises((RuntimeError, asyncio.TimeoutError)):
+            await self.submit(preview, timeout=.05)
         self.assertEqual(self.store.journals()[-1]['status'], 'uncertain')
-
-    async def test_new_failed_reconciliation_invalidates_prior_acceptance_evidence(self):
-        result = await self.transition('native', 261, accept=False)
+    async def test_failed_check_leaves_it_open_and_never_resends(self):
+        self.transport.native = False
+        preview = self.editor.preview_configuration(40001, 'native', 261)
         with self.assertRaises(asyncio.TimeoutError):
-            await self.editor.reconcile(result['transaction'], timeout=.01)
+            await self.submit(preview, timeout=.05)
+        receipt = self.store.journals()[-1]
+        self.runtime.mesh_ready = self.transport.ready = True
+        self.runtime.session()
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.editor.reconcile(receipt['id'], timeout=.01)
+        self.assertEqual(self.store.journals()[-1]['status'], 'uncertain')
         with self.assertRaises(ValueError):
-            self.editor.accept_observed(result['transaction'])
+            self.editor.accept_observed(receipt['id'])
         self.assertEqual(len(self.transport.frames), 1)
-
     async def test_initial_native_status_requires_forward_behavior_from_ping(self):
         claim = self.store.journals()[0]
         destination = self.store.inventory()['groups'][0]
@@ -567,3 +586,17 @@ class DimmerControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(max(b-a for a,b in zip(sizes, sizes[1:])), 400)
         self.assertEqual(len(self.transport.frames), 10)
         self.assertEqual(len([g for g in self.store.inventory()['groups'] if g['protected']]), 1)
+
+
+class ReviewRefusalTextTests(unittest.TestCase):
+    def test_every_explained_reason_is_a_real_refusal_and_unknown_reasons_pass_through(self):
+        import inspect
+        from avionmesh_pi import dimmer_control
+        from avionmesh_pi.dimmer_control import FRESH_OBSERVATION_REQUIRED, REVIEW_REFUSALS, review_refusal
+        source = inspect.getsource(dimmer_control)
+        for reason in REVIEW_REFUSALS:
+            with self.subTest(reason=reason):
+                self.assertTrue(reason == FRESH_OBSERVATION_REQUIRED or f"ValueError('{reason}')" in source)
+        self.assertIn('did not hear', review_refusal(ValueError(FRESH_OBSERVATION_REQUIRED)))
+        self.assertIn('within 20 seconds', review_refusal(ValueError(FRESH_OBSERVATION_REQUIRED), waited_ms=20000))
+        self.assertEqual(review_refusal(ValueError('Synthetic')), 'The bridge refused this review: Synthetic.')

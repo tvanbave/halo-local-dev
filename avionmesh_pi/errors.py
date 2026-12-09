@@ -19,6 +19,7 @@ class OperationNotStarted(RuntimeError):
         'removal_baseline_unavailable': 'The bridge could not complete the initial unpaired-device scan. No removal was sent. Keep the lights powered and try again after Bluetooth reconnects.',
         'removal_target_unresponsive': 'This light did not answer the identity check. No removal was sent. Keep it powered on and check its connection before trying again.',
         'anyplace_wake_timeout': 'No fresh Anyplace wake was received. No controller command was sent. Review setup and start a new request when the dimmer is ready.',
+        'controller_not_answering': 'The control did not answer before anything was assigned, so nothing changed and the attempt is closed. Check its power (wake a battery keypad by pressing a button), then start setup again.',
         'anyplace_admission_expired': 'The Anyplace wake or setup conditions changed before dispatch. No controller command was sent. Refresh and review setup before starting a new request.',
     }
 

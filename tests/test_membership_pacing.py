@@ -98,7 +98,7 @@ class MembershipPacingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending[0]['detail']['baseline_table']['groups'], [])
         self.assertEqual(pending[0]['detail']['verification_failure'], {
             'phase': 'postwrite_readback', 'reason': 'timeout',
-            'session_changed': False, 'mesh_ready': True})
+            'session_changed': False, 'mesh_ready': True, 'read_rounds': 0})
         self.assertNotIn(40003, next(g for g in self.store.inventory()['groups'] if g['group_id'] == 291)['members'])
 
     async def test_session_change_during_baseline_wait_prevents_setter(self):
@@ -128,7 +128,7 @@ class MembershipPacingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt['status'], 'uncertain')
         self.assertEqual(receipt['detail']['verification_failure'], {
             'phase': 'postwrite_readback', 'reason': 'runtime_error',
-            'session_changed': True, 'mesh_ready': True})
+            'session_changed': True, 'mesh_ready': True, 'read_rounds': 0})
 
     async def test_cancellation_during_postwrite_wait_keeps_uncertain_receipt(self):
         def cancel_wait():

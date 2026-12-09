@@ -8,7 +8,8 @@ import copy
 import json
 
 from .keypad import AdmissionExpired, KeypadService, snapshot, table_write
-from .lifecycle import reload_inventory
+from .lifecycle import reload_inventory, publication_failed
+from .errors import OperationNotStarted
 from .keypad_ownership import PARTIAL_SETUP_SCHEMA, classify_setup_table, stored_tables
 
 
@@ -185,6 +186,7 @@ class KeypadOnboarding:
                 self.keypad.progress[target] = 'verified'
                 r.emit(r.discovery())
             except Exception:
+                publication_failed(r)
                 result.update(publication_pending=True, requires_review=True)
             return result
 
@@ -284,18 +286,31 @@ class KeypadOnboarding:
                 r.store.set('inventory', data)
                 self.save(identifier, d, 'verified')
                 r.store.save_binding(target, working)
-            reload_inventory(r)
-            r.store.save_binding(target, working)
-            r.core.controllers.bindings[target] = working
-            self.keypad.remember_binding(target, working)
-            r.emit(r.discovery())
-            return {'transaction': identifier, 'setup_complete': True, 'ready': ready,
-                    'existing_assignments_preserved': True}
-        except BaseException:
+            result = {'transaction': identifier, 'setup_complete': True, 'ready': ready,
+                      'existing_assignments_preserved': True}
             try:
-                self.save(identifier, d, 'uncertain' if d['attempted'] else 'prepared')
+                reload_inventory(r)
+                r.store.save_binding(target, working)
+                r.core.controllers.bindings[target] = working
+                self.keypad.remember_binding(target, working)
+                r.emit(r.discovery())
+            except Exception:
+                # The setup is saved as verified; a refresh failure never reopens it.
+                publication_failed(r)
+                result['publication_refresh_pending'] = True
+            return result
+        except BaseException as error:
+            unsent = not d['attempted'] and not d['stages']
+            try:
+                if unsent:
+                    # Nothing was written: close the attempt so setup can start again.
+                    d['cancelled_before_dispatch'] = True
+                    d['dispatch_not_started'] = True
+                self.save(identifier, d, 'cancelled' if unsent else 'uncertain')
             finally:
                 await r.transport.disconnect()
                 r.mesh_ready = False
                 r.session()
+            if unsent and isinstance(error, asyncio.TimeoutError):
+                raise OperationNotStarted('controller_not_answering') from error
             raise

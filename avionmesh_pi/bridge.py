@@ -75,7 +75,11 @@ class Bridge:
         return {"mode": "offline_intent", "topic": topic, "payload": payload,
                 "retain": retain, "qos": 0}
 
-    def discovery(self):
+    def discovery(self, rooms=None):
+        """Home Assistant discovery. The device carries the owner's name (and room, as a first-time
+        area suggestion); the entity has no name of its own, so it is the device's main entity.
+        Without a device name, Home Assistant falls back to the broker's name (e.g. "127.0.0.1")."""
+        rooms = rooms if isinstance(rooms, dict) else {}
         messages = []
         for d in self.devices.values():
             if not d.exposed or d.product_id not in {**CONTROLLERS, **LIGHTS}:
@@ -84,13 +88,17 @@ class Bridge:
             component = "event" if controller else "light"
             uid = f"{self.node}_{d.device_id}"
             topic = f"{self.prefix}/{component}/{d.device_id}"
-            config = {"name": d.name, "unique_id": uid,
+            device = {"identifiers": [uid], "name": d.name, "manufacturer": "HALO / Avi-on",
+                      "model": (CONTROLLERS if controller else LIGHTS)[d.product_id]}
+            room = rooms.get(str(d.device_id))
+            if isinstance(room, str) and room.strip():
+                device["suggested_area"] = room.strip()
+            config = {"name": None, "unique_id": uid,
                       "state_topic": topic + ("/event" if controller else "/state"),
                       "availability": [{"topic": self.prefix + "/availability"},
                                        {"topic": self.prefix + "/mesh/availability"}],
                       "availability_mode": "all",
-                      "device": {"identifiers": [uid], "manufacturer": "HALO / Avi-on",
-                                 "model": (CONTROLLERS if controller else LIGHTS)[d.product_id]}}
+                      "device": device}
             if controller:
                 config["event_types"] = EVENT_TYPES.copy()
             else:

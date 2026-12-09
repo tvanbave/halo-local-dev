@@ -289,6 +289,31 @@ def browser_login_setting(value):
     raise SetupError('Set HALO_BROWSER_LOGIN to true or false, or leave it empty to keep the saved setting.')
 
 
+def recover_interrupted_write(path):
+    """Let SQLite roll back a write cut off by a power loss; return whether it did.
+
+    A rollback journal left beside the database after an unclean shutdown can only be replayed
+    by a read-write connection, so the read-only startup check would refuse the installation.
+    Called under the installation lock, before any other connection to this database.
+    """
+    journal = path.with_name(path.name + '-journal')
+    try:
+        info = journal.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError('Invalid private file')
+    # mode=rw never creates a database; the first read replays and removes a hot journal.
+    db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None, timeout=0)
+    try:
+        db.execute('PRAGMA schema_version').fetchone()
+    finally:
+        db.close()
+    sync_directory(path.parent)
+    # An empty or never-synced journal is not "hot": SQLite may leave it, and it blocks nothing.
+    return not (journal.exists() or journal.is_symlink())
+
+
 def existing_config(directory, host, port, adapter, *, removal=None, browser_login=None):
     """Never create a database to replace missing durable transmit history."""
     if removal is not None and type(removal) is not bool:
@@ -314,6 +339,9 @@ def existing_config(directory, host, port, adapter, *, removal=None, browser_log
         fingerprint = hashlib.sha256(derive_mcp_key(private_text(final / 'mesh_passphrase'))).hexdigest()
         if fingerprint != identity['mesh_fingerprint']:
             raise ValueError('Mesh identity mismatch')
+        if recover_interrupted_write(final / 'state/bridge.sqlite3'):
+            print('Setup: An unfinished database write from an unclean shutdown was rolled back by SQLite; '
+                  'saved state is as of the last completed write.', flush=True)
         db = sqlite3.connect((final / 'state/bridge.sqlite3').as_uri() + '?mode=ro', uri=True)
         try:
             metadata = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM metadata')}

@@ -14,7 +14,7 @@ from .bridge import LIGHTS
 from .cloud_provenance import device_source
 from .errors import OperationNotStarted
 from .keypad_ownership import stored_tables
-from .lifecycle import reload_inventory
+from .lifecycle import reload_inventory, publication_failed
 from .protocol import Packet, decode_controller, integer
 
 SCHEMA = 'dimmer-control-v1'
@@ -90,6 +90,45 @@ def dimmer_identity(target, product, journals, retired_claims, retired_addresses
 
 def _matches_identity(detail, identity):
     return {k: detail[k] for k in ('claim', 'claim_receipt', 'cloud_source') if k in detail} == identity
+
+
+FRESH_OBSERVATION_REQUIRED = 'Fresh current native target observation required'
+# A dimmer this bridge paired from factory state and never configured has no destination, so a
+# tap sends nothing. Its review uses baseline target 0 (never a real group) for this many ms.
+UNASSIGNED_REVIEW_MS = 60000
+UNASSIGNED_TARGET = 0
+# Longest a review request waits for the owner's tap. A tap stays usable for 15 seconds.
+REVIEW_TAP_WAIT_MS = 20000
+# Plain explanations of review refusals, shown on the page. Unlisted reasons are shown as is.
+REVIEW_REFUSALS = {
+    FRESH_OBSERVATION_REQUIRED: 'The bridge did not hear the dimmer. Tap On once and release it, '
+        'then review again.',
+    'Managed dimmer configuration disabled or inventory incomplete':
+        'Dimmer editing is turned off, or the bridge\'s device list is not complete.',
+    'Imported dimmer conversion requires Home Assistant mode and connected MQTT':
+        'This imported dimmer can only switch to Home Assistant control, and MQTT must be connected.',
+    'Dimmer inventory identity changed': 'This dimmer\'s record changed. Close this form and open it again.',
+    'Protected source is not safely owned by this dimmer':
+        'The dimmer sends to a protected target that the bridge cannot confirm belongs to it, '
+        'so the bridge will not change it.',
+    'Expected known native lighting group': 'That lighting group no longer exists. Choose another group.',
+    'Expected ordinary nonempty lighting group': 'Choose an ordinary lighting group that has lights in it.',
+    'Native group contains an unknown or non-light member':
+        'That group contains a device that is not a known light. Check the group\'s members.',
+    'Duplicate group member': 'That group lists a light twice. Check the group\'s members.',
+    'Private target capacity exhausted': 'No free Home Assistant target is left on this bridge.',
+    'Dimmer already uses this destination': 'The dimmer already controls that. There is nothing to change.',
+}
+
+
+def review_refusal(error, *, waited_ms=0):
+    """The page's explanation for a refused review; never changes what was refused."""
+    reason = str(error)
+    if reason == FRESH_OBSERVATION_REQUIRED and waited_ms:
+        seconds = max(1, round(waited_ms / 1000))
+        return (f'No tap was heard within {seconds} second{"s" if seconds != 1 else ""}. '
+                'Choose Review change, then tap On on the dimmer once and release it.')
+    return REVIEW_REFUSALS.get(reason, f'The bridge refused this review: {reason}.')
 
 
 def _forward(sequence, previous):
@@ -239,6 +278,36 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
 class ManagedDimmerConfiguration:
     def __init__(self, editor):
         self.editor, self.runtime = editor, editor.runtime
+        self._unassigned_reviews = {}
+
+    def _never_configured(self, target, identity):
+        """True only for a dimmer this bridge paired itself and has never seen or set a destination for.
+
+        Pairing proved the device was unpaired (factory state). No setup or edit was ever sent
+        to it (only attempts closed before anything was sent), the bridge has never heard it
+        command any target, and no target lists it as a source. Imported dimmers never qualify.
+        """
+        r = self.runtime
+        if 'cloud_source' in identity or r.native_observations.get(target) is not None:
+            return False
+        if r.native_sequences.get(target) is not None:
+            return False
+        for j in r.store.journals():
+            if j['target'] == target and j['kind'] in KINDS and not (
+                    j['status'] == 'cancelled' and j['detail'].get('dispatch_not_started') is True):
+                return False
+        return not any(target in owners for owners in r.store.get('target_sources', {}).values())
+
+    def _unassigned_stamp(self, target, identity):
+        """One review window per dimmer; review and confirm see the same baseline inside it."""
+        r = self.runtime
+        if not self._never_configured(target, identity):
+            self._unassigned_reviews.pop(target, None)
+            return None
+        now, stamp = r.clock(), self._unassigned_reviews.get(target)
+        if stamp is None or not 0 <= now - stamp <= UNASSIGNED_REVIEW_MS:
+            stamp = self._unassigned_reviews[target] = now
+        return stamp
 
     def _identity(self, target, product):
         r = self.runtime
@@ -310,13 +379,16 @@ class ManagedDimmerConfiguration:
         if len(devices) != 1 or devices[0]['product_id'] != product:
             raise ValueError('Dimmer inventory identity changed')
         baseline = r.native_observations.get(target)
-        if (not baseline or not 0 <= r.clock()-baseline[1] <= 15000
+        unassigned = None if baseline else self._unassigned_stamp(target, identity)
+        if unassigned is not None:
+            baseline = ({'target': UNASSIGNED_TARGET, 'sequence': None, 'target_generation': 0}, unassigned)
+        elif (not baseline or not 0 <= r.clock()-baseline[1] <= 15000
                 or type(baseline[0].get('target')) is not int
                 or (imported and r.native_sequences.get(target) != baseline[0].get('sequence'))
                 or not _forward(baseline[0].get('sequence'), None)
                 or type(baseline[0].get('target_generation')) is not int):
-            raise ValueError('Fresh current native target observation required')
-        source = self._source_group(baseline[0]['target'], imported)
+            raise ValueError(FRESH_OBSERVATION_REQUIRED)
+        source = None if unassigned is not None else self._source_group(baseline[0]['target'], imported)
         owned = self._owned(target, product, identity)
         if source is not None and source.get('protected') is not False and source['group_id'] not in owned:
             raise ValueError('Protected source is not safely owned by this dimmer')
@@ -358,7 +430,9 @@ class ManagedDimmerConfiguration:
                 'source_group': plan['baseline']['target'],
                 'source_mode': 'ha' if plan['source_group'] and plan['source_group']['protected'] else 'native',
                 'baseline': plan['baseline'], 'revision': revision,
-                'valid_for_ms': 15000-(self.runtime.clock()-plan['baseline']['observed_ms']),
+                'valid_for_ms': (UNASSIGNED_REVIEW_MS if plan['baseline']['target'] == UNASSIGNED_TARGET else 15000)
+                                - (self.runtime.clock()-plan['baseline']['observed_ms']),
+                'unassigned': plan['baseline']['target'] == UNASSIGNED_TARGET,
                 'reuses_ha_target': mode == 'ha' and not plan['new_reservation'],
                 'assignment_read_back': False}
 
@@ -380,7 +454,10 @@ class ManagedDimmerConfiguration:
         if prior != detail['prior'] or _binding_snapshot(r.store) != detail['bindings']:
             raise ValueError('Dimmer history or retained keypad references changed')
         groups = r.store.inventory()['groups']
-        if self._source_group(detail['baseline']['target'], 'cloud_source' in identity) != detail['source_group']:
+        if detail['baseline']['target'] == UNASSIGNED_TARGET:
+            if detail['source_group'] is not None:
+                raise ValueError('Reviewed source changed')
+        elif self._source_group(detail['baseline']['target'], 'cloud_source' in identity) != detail['source_group']:
             raise ValueError('Reviewed source changed')
         for name in ('source_group', 'reservation'):
             group = detail[name]
@@ -506,7 +583,12 @@ class ManagedDimmerConfiguration:
                     if 'cloud_source' in detail and not (r.mqtt_enabled and r.mqtt_ready):
                         raise ValueError('MQTT disconnected before assignment')
                     latest = r.native_observations.get(target)
-                    if (not latest or ('cloud_source' in detail and latest[0]['sequence'] != r.native_sequences.get(target))
+                    if plan['baseline']['target'] == UNASSIGNED_TARGET:
+                        # Still no destination: nothing heard from it, inside the review window.
+                        if (latest is not None or r.native_sequences.get(target) is not None
+                                or not 0 <= r.clock()-plan['baseline']['observed_ms'] <= UNASSIGNED_REVIEW_MS):
+                            raise ValueError('Reviewed native target changed or expired')
+                    elif (not latest or ('cloud_source' in detail and latest[0]['sequence'] != r.native_sequences.get(target))
                             or latest[0]['target'] != plan['baseline']['target']
                             or latest[0].get('target_generation') != plan['baseline']['target_generation']
                             or not 0 <= r.clock()-plan['baseline']['observed_ms'] <= 15000):
@@ -529,11 +611,11 @@ class ManagedDimmerConfiguration:
                 self._authority(identifier, detail)
                 detail['observed'] = observed
                 self.editor.save(identifier, detail, 'uncertain')
-                self.editor.observed[identifier] = r.clock()
-                r.emit(r.discovery())
+                # The owner's own test tap went to the new destination: that is the confirmation.
+                finished = self._complete(identifier, detail)
                 return {'transaction': identifier, 'mode': mode, 'group': plan['reservation']['group_id'],
-                        'desired_behavior_observed': True, 'acceptance_required': True,
-                        'assignment_read_back': False}
+                        'desired_behavior_observed': True, 'acceptance_required': False,
+                        'accepted_observed_behavior': True, 'assignment_read_back': False, **finished}
             except BaseException as error:
                 operation_result = {'transaction': identifier, 'mode': mode,
                                     'group': plan['reservation']['group_id']}
@@ -586,15 +668,21 @@ class ManagedDimmerConfiguration:
             self._authority(identifier, detail, statuses=('uncertain',))
             detail['observed'] = observed
             self.editor.save(identifier, detail, 'uncertain')
-            self.editor.observed[identifier] = r.clock()
+            finished = self._complete(identifier, detail)
             return {'transaction': identifier, 'mode': detail['mode'], 'group': detail['reservation']['group_id'],
-                    'desired_behavior_observed': True, 'acceptance_required': True,
-                    'assignment_read_back': False, 'write_retried': False}
+                    'desired_behavior_observed': True, 'acceptance_required': False,
+                    'accepted_observed_behavior': True, 'assignment_read_back': False, 'write_retried': False,
+                    **finished}
 
     def accept(self, identifier):
         r = self.runtime
         journal = self.editor.receipt(identifier)
         detail = journal['detail']
+        if (journal['kind'] == 'dimmer_edit' and journal['status'] == 'verified'
+                and detail.get('control_schema') == SCHEMA and detail.get('observed')):
+            # Already finished when the bridge saw the test tap; accepting again changes nothing.
+            return {'transaction': identifier, 'accepted_observed_behavior': True, 'already_accepted': True,
+                    'mode': detail['mode'], 'group': detail['reservation']['group_id'], 'assignment_read_back': False}
         if (r.operation.locked() or not r.mesh_ready or not r.transport.ready
                 or identifier not in self.editor.observed
                 or not 0 <= r.clock()-self.editor.observed[identifier] <= 15000):
@@ -609,6 +697,20 @@ class ManagedDimmerConfiguration:
                 or r.native_sequences.get(target) != evidence.get('sequence')
                 or detail.get('dispatch_not_started')):
             raise ValueError('Latest native behavior no longer matches the retained observation')
+        result = {'transaction': identifier, 'accepted_observed_behavior': True,
+                  'mode': detail['mode'], 'group': group, 'assignment_read_back': False}
+        result.update(self._complete(identifier, detail))
+        return result
+
+    def _complete(self, identifier, detail):
+        """Record the observed destination as the dimmer's control setting.
+
+        Called when the bridge has just observed the owner's own tap command the new
+        destination (configure or check), or by the explicit accept kept for older receipts.
+        """
+        r = self.runtime
+        journal = self.editor.receipt(identifier)
+        target = journal['target']
         with r.store.transaction():
             inventory = copy.deepcopy(r.store.inventory())
             if detail['mode'] == 'ha':
@@ -618,10 +720,10 @@ class ManagedDimmerConfiguration:
             r.store.set('inventory', inventory)
             r.store.set('local_modes', [i for i in r.store.get('local_modes', []) if i != target])
             self.editor.save(identifier, detail, 'verified')
-        result = {'transaction': identifier, 'accepted_observed_behavior': True,
-                  'mode': detail['mode'], 'group': group, 'assignment_read_back': False}
+        self.editor.observed.pop(identifier, None)
         try:
             reload_inventory(r)
         except Exception:
-            result['publication_refresh_pending'] = True
-        return result
+            publication_failed(r)
+            return {'publication_refresh_pending': True}
+        return {}

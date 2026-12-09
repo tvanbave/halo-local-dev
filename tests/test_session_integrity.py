@@ -16,13 +16,28 @@ class SessionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.mqtt.outbox.connection(True);self.runtime.sink=self.mqtt.outbox.put
     async def asyncTearDown(self):self.store.close();self.temp.cleanup()
     async def test_pre_boundary_queued_command_and_event_are_discarded(self):
+        # Without an availability hold (HA was not connected when the link dropped) both go.
         self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
         self.mqtt.outbox.put(self.runtime.core.intent(self.runtime.core.prefix+'/controller/40001/input/on',{'event_type':'on'}))
+        self.runtime.core.ready_since=None
         self.runtime.mesh_ready=False;self.runtime.session();self.runtime.mesh_ready=True;self.runtime.session()
         task=asyncio.create_task(self.mqtt.command_loop())
         try:
             await asyncio.sleep(.01)
             self.assertEqual(self.transport.frames,[])
+            self.assertEqual(len(self.mqtt.outbox.events),0)
+        finally:task.cancel();await asyncio.gather(task,return_exceptions=True)
+    async def test_dev99_never_sent_command_is_sent_once_in_the_next_session_and_event_still_dropped(self):
+        self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
+        self.mqtt.outbox.put(self.runtime.core.intent(self.runtime.core.prefix+'/controller/40001/input/on',{'event_type':'on'}))
+        self.runtime.mesh_ready=False;self.runtime.session()
+        self.assertEqual((len(self.mqtt.commands),len(self.mqtt.held)),(0,1))
+        self.runtime.mesh_ready=True;self.runtime.session()
+        task=asyncio.create_task(self.mqtt.command_loop())
+        try:
+            await asyncio.sleep(.01)
+            self.assertEqual(self.mqtt.counts['commands_sent'],1)
+            self.assertEqual(self.mqtt.counts['held_command_released'],1)
             self.assertEqual(len(self.mqtt.outbox.events),0)
         finally:task.cancel();await asyncio.gather(task,return_exceptions=True)
     async def test_compound_control_cannot_continue_on_replacement_session(self):
@@ -42,6 +57,10 @@ class SessionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'['*1000+b']'*1000,False)
         self.assertEqual(self.mqtt.counts['invalid_command'],1)
         self.runtime.mesh_ready=False;self.runtime.session()
+        self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
+        self.assertEqual(len(self.mqtt.commands),0)
+        self.assertEqual(self.mqtt.counts['held_command'],1)  # dev99: held during the reconnect
+        self.runtime._end_availability_hold()
         self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
         self.assertEqual(len(self.mqtt.commands),0)
         self.assertEqual(self.mqtt.counts['offline_command'],1)

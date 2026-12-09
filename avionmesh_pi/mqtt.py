@@ -17,6 +17,39 @@ COMMAND_LIFETIME_MS = 5000
 # Scene activation first surveys reference ownership. Commands remain revocable
 # across broker/session changes until the one recall dispatch.
 SCENE_COMMAND_LIFETIME_MS = 120000
+# Home Assistant's JSON light schema always advertises transitions, and light groups pass them
+# on. HALO commands have no known fade time, so a valid transition is accepted and ignored: the
+# light changes at once, as with transition 0. Anything else unknown still rejects the command.
+MAX_IGNORED_TRANSITION_S = 3600
+# dev99: a light command that arrives while the Bluetooth link is reconnecting (inside the
+# runtime's availability hold), or was still queued when the link dropped, is kept - newest per
+# light - and queued again when the new session starts, unless it is older than this by then.
+# Only never-dispatched commands are kept; scene commands are not.
+HELD_COMMAND_MS = 30000
+MAX_HELD_COMMANDS = 128
+
+
+def merge_light_values(previous, values):
+    """Newest wins. Power and level are one adjustment, colour is independent; off replaces all."""
+    if previous is None or values.get('state') == 'OFF' or values.get('brightness') == 0:
+        return dict(values)
+    replaced = set(values)
+    if 'state' in values or 'brightness' in values:
+        replaced.update(('state', 'brightness'))
+    merged = {k: v for k, v in previous.items() if k not in replaced}
+    merged.update(values)
+    return merged
+
+
+def strip_transition(values):
+    """Remove a well-formed HA transition (seconds); return whether one was present."""
+    if not isinstance(values, dict) or 'transition' not in values:
+        return False
+    seconds = values.pop('transition')
+    if (type(seconds) not in (int, float) or seconds != seconds
+            or not 0 <= seconds <= MAX_IGNORED_TRANSITION_S):
+        raise ValueError('Invalid transition')
+    return True
 
 
 class QueuedCommand(NamedTuple):
@@ -96,6 +129,7 @@ class MqttService:
         self.client_factory = client_factory
         self.outbox = Outbox(runtime.clock, capacity=65536,event_capacity=256, timings=runtime.command_timings)
         self.commands = OrderedDict()
+        self.held = OrderedDict()  # target -> (received_ms, values) while the link reconnects
         self.broker_epoch = 0
         self.scene_cleanup_acks = {}
         self.command_wake = asyncio.Event()
@@ -103,20 +137,60 @@ class MqttService:
         runtime.session_observers.append(self.invalidate_session)
         runtime.mqtt_metrics=lambda:{'counters':dict(self.counts),'outbox':dict(self.outbox.counts),
             'queued_commands':len(self.commands),'queued_states':len(self.outbox.states),
-            'queued_events':len(self.outbox.events)}
+            'queued_events':len(self.outbox.events),'held_commands':len(self.held)}
+
+    def _holding(self):
+        active = getattr(self.runtime, 'availability_hold_active', None)
+        return bool(active and active())
 
     def invalidate_session(self):
-        self.counts['session_commands_dropped']+=len(self.commands)
+        runtime = self.runtime
+        if not runtime.mesh_ready and runtime.mqtt_ready and self._holding():
+            # Dispatch removes a command from the queue before its first setter, so
+            # everything still queued here was never sent and is safe to send later.
+            for target, intent in self.commands.items():
+                if isinstance(target, tuple):
+                    self.counts['session_commands_dropped'] += 1
+                else:
+                    self._hold(target, intent.values, intent.received)
+        else:
+            self.counts['session_commands_dropped']+=len(self.commands)
         self.commands.clear();self.command_wake.clear()
         self.outbox.counts['session_events_dropped']+=len(self.outbox.events)
         self.outbox.events.clear()
+        if runtime.mesh_ready and runtime.mqtt_ready and self.held:
+            self._release_held()
+
+    def _hold(self, target, values, received):
+        previous = self.held.get(target)
+        if previous is None and len(self.held) >= MAX_HELD_COMMANDS:
+            self.counts['command_overflow'] += 1
+            return
+        merged = merge_light_values(None if previous is None else previous[1], values)
+        self.held[target] = (max(received, previous[0]) if previous else received, merged)
+        self.held.move_to_end(target)
+
+    def _release_held(self):
+        """Queue held commands for the new session; each gets a fresh admission window."""
+        now = self.runtime.clock()
+        held, self.held = self.held, OrderedDict()
+        for target, (received, values) in held.items():
+            if not 0 <= now - received <= HELD_COMMAND_MS:
+                self.counts['held_command_expired'] += 1
+                continue
+            self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch,
+                                                  dict(values), dict.fromkeys(values, now))
+            self.counts['held_command_released'] += 1
+        if self.commands:
+            self.command_wake.set()
 
     def _connection(self, ready):
         self.scene_cleanup_acks.clear()
         if ready or self.runtime.mqtt_ready:
             self.broker_epoch += 1
         if not ready:
-            self.counts['broker_commands_dropped'] += len(self.commands)
+            self.counts['broker_commands_dropped'] += len(self.commands) + len(self.held)
+            self.held.clear()
             self.commands.clear()
             self.command_wake.clear()
         self.outbox.connection(ready)
@@ -134,11 +208,15 @@ class MqttService:
         if retained:
             self.counts["retained_rejected"] += 1
             return
-        if not self.runtime.mesh_ready or not self.runtime.mqtt_ready:
+        holding = self.runtime.mqtt_ready and not self.runtime.mesh_ready and self._holding()
+        if (not self.runtime.mesh_ready or not self.runtime.mqtt_ready) and not holding:
             self.counts['offline_command']+=1
             return
         parts = topic.split("/")
         scene_command = topic.startswith(prefix + "/scene/")
+        if holding and scene_command:
+            self.counts['offline_command'] += 1
+            return
         if len(parts) != 5 or parts[-1] != "set":
             return
         if scene_command:
@@ -156,6 +234,7 @@ class MqttService:
                     raise ValueError("Command too large")
                 target = int(parts[-2])
                 values = json.loads(payload)
+                ignored_transition = strip_transition(values)
                 if not isinstance(values, dict) or not values or values.keys() - {'state', 'brightness', 'color_temp'}:
                     raise ValueError("Invalid light command")
                 if 'state' in values and values['state'] not in ('ON', 'OFF'):
@@ -167,6 +246,12 @@ class MqttService:
                 self.runtime.check_light_features(target, values)
             except (ValueError, TypeError, RecursionError):
                 self.counts["invalid_command"] += 1
+                return
+            if ignored_transition:
+                self.counts['transition_ignored'] += 1
+            if holding:
+                self._hold(target, values, self.runtime.clock())
+                self.counts['held_command'] += 1
                 return
         if target not in self.commands and len(self.commands) >= 128:
             self.counts["command_overflow"] += 1

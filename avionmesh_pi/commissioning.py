@@ -6,7 +6,9 @@ import uuid
 
 from .identity import (advertised_identity, ping_token, wired_reset_profile,
                        bootstrap_reset_profile, pre_key_claim_profile, rl4_public_key_claim_profile, a19_pre_address_claim_profile,
-                       rl4_pre_network_key_claim_profile)
+                       anyplace_public_key_claim_profile, rl4_pre_network_key_claim_profile,
+                       anyplace_pre_network_key_claim_profile, no_key_claim_profile, owner_reset_claim_profile,
+                       BATTERY_MODELS)
 from .association import (AssociationError, Association, MASP_RESPONSE_OPCODES, discovery_request,
                           open_envelope, uuid_hash)
 from .bridge import CONTROLLERS, LIGHTS, Bridge, load_devices
@@ -15,6 +17,12 @@ from .protocol import ping_command, ping_match
 REPLY_WAIT = 5        # seconds per association reply
 SLOW_REPLY_WAIT = 15  # DeviceID and network-key replies
 ASSOCIATION_DEADLINE = 60  # whole 12-request exchange
+# dev100: a request before the address or key is sent is repeated, byte for byte,
+# when its reply is late. The mesh already repeats every message several times, so
+# the device sees nothing new. The step's overall wait (REPLY_WAIT) is unchanged.
+RESEND_AFTER = 1.5
+MAX_STEP_RESENDS = 2
+RESEND_STATES = ('association', 'public_key', 'confirm', 'random')
 ANYPLACE_WAKE_WAIT = 120  # one owner-coordinated wake, no automatic retry
 BATTERY_CLAIM_WAKE_WAIT = 120  # explicit saved-claim proof only
 
@@ -325,27 +333,48 @@ class Commissioning:
                 'relay_address':getattr(r.transport, 'address', None),
                 'relay_preferred':getattr(r.transport, 'relay_preferred', None),
                 'bootstrap_address':':'.join(f'{b:02X}' for b in uuid_bytes[:6][::-1]) if automatic_bootstrap else (bootstrap.selected_address if direct_bootstrap else None)})
-            async def dispatch(frame):
+            last_request = [None]
+            async def dispatch(frame, *, resend=False):
+                # submissions_* count distinct requests, so a phase/count pair still names
+                # exactly which requests could have been sent. A resend repeats the last
+                # request byte for byte and is counted separately (resends_*).
                 nonlocal failure_reason
-                self._batch_guard()
+                if not resend:
+                    self._batch_guard()
+                elif getattr(r, 'maintenance', False):
+                    # The repeat runs on the claim's own timer task, which the claim
+                    # awaits before it continues; only the restart check applies.
+                    raise RuntimeError('Bridge is restarting for restore')
                 r.store.require_tx_ready()
                 if generation != r.generation or not r.transport.ready:
                     failure_reason = ('association_session_changed' if generation != r.generation
                                       else 'association_transport_unavailable')
                     raise RuntimeError('Association session changed before submission')
-                step = {'state': protocol.state, 'chunk': protocol.chunk,
-                        'started_ms': max(0, r.clock() - started_at)}
-                steps.append(step)
+                if resend:
+                    if frame is None or not steps or protocol.state not in RESEND_STATES:
+                        raise RuntimeError('Only a pre-address request can be repeated')
+                    step = steps[-1]
+                    step['resends'] = step.get('resends', 0) + 1
+                else:
+                    step = {'state': protocol.state, 'chunk': protocol.chunk,
+                            'started_ms': max(0, r.clock() - started_at)}
+                    steps.append(step)
+                    last_request[0] = frame
                 with r.store.transaction():
                     receipt = next(j for j in r.store.journals() if j['id'] == record)
                     detail = receipt['detail']
-                    detail['association_phase'] = protocol.state
-                    detail['submissions_attempted'] += 1
+                    if resend:
+                        detail['resends_attempted'] = detail.get('resends_attempted', 0) + 1
+                    else:
+                        detail['association_phase'] = protocol.state
+                        detail['submissions_attempted'] += 1
                     r.store.db.execute('UPDATE journals SET detail=? WHERE id=?', (json.dumps(detail), record))
-                step['write_started_ms'] = max(0, r.clock() - started_at)
+                if not resend:
+                    step['write_started_ms'] = max(0, r.clock() - started_at)
                 try:
                     await r.transport.send(frame)
-                    step['write_finished_ms'] = max(0, r.clock() - started_at)
+                    if not resend:
+                        step['write_finished_ms'] = max(0, r.clock() - started_at)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -356,7 +385,8 @@ class Commissioning:
                     raise RuntimeError('Association session changed during submission')
                 with r.store.transaction():
                     receipt = next(j for j in r.store.journals() if j['id'] == record)
-                    receipt['detail']['submissions_accepted'] += 1
+                    key = 'resends_accepted' if resend else 'submissions_accepted'
+                    receipt['detail'][key] = receipt['detail'].get(key, 0) + 1
                     r.store.db.execute('UPDATE journals SET detail=? WHERE id=?', (json.dumps(receipt['detail']), record))
             def checkpoint_complete():
                 # Durable proof is the observed final ACK, not a successful send.
@@ -432,6 +462,49 @@ class Commissioning:
             try:
                 r.store.transition(record, "prepared", "attempted")
                 await dispatch(protocol.start())
+                resend_failed = object()
+                async def reply_or_resend():
+                    # Lights may take longer to answer the address and key steps
+                    # (ESP allows 30 s overall); those are never repeated. Before the
+                    # address, a separate timer repeats the unanswered request while the
+                    # step's ordinary wait runs unchanged.
+                    if protocol.state not in RESEND_STATES:
+                        return await asyncio.wait_for(queue.get(), SLOW_REPLY_WAIT
+                            if protocol.state in ('device_id', 'network_key') else REPLY_WAIT)
+                    if not queue.empty():
+                        # Already answered: the same wait as before dev100, no timer needed.
+                        return await asyncio.wait_for(queue.get(), REPLY_WAIT)
+                    key, stop, phase = (protocol.state, protocol.chunk), asyncio.Event(), ['sleeping']
+                    async def resender():
+                        try:
+                            for _ in range(MAX_STEP_RESENDS):
+                                phase[0] = 'sleeping'
+                                await asyncio.sleep(RESEND_AFTER)
+                                if stop.is_set() or (protocol.state, protocol.chunk) != key or overflow:
+                                    return
+                                phase[0] = 'sending'  # never cancelled mid-write
+                                await dispatch(last_request[0], resend=True)
+                                if stop.is_set():
+                                    return
+                        except asyncio.CancelledError:
+                            raise
+                        except BaseException:
+                            try:
+                                queue.put_nowait(resend_failed)  # end the wait now
+                            except asyncio.QueueFull:
+                                pass
+                            raise
+                    task = asyncio.create_task(resender())
+                    try:
+                        frame = await asyncio.wait_for(queue.get(), REPLY_WAIT)
+                    finally:
+                        stop.set()
+                        if phase[0] == 'sleeping' and not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    if frame is resend_failed:
+                        raise RuntimeError('Association request could not be repeated')
+                    return frame
                 async def exchange():
                     nonlocal failure_reason
                     while protocol.state != "complete":
@@ -441,10 +514,7 @@ class Commissioning:
                                               else 'association_transport_unavailable')
                             raise RuntimeError("Association stream lost")
                         try:
-                            # Lights may take longer to answer the address and key steps
-                            # (ESP allows 30 s overall). Waiting longer sends nothing extra.
-                            frame = await asyncio.wait_for(queue.get(), SLOW_REPLY_WAIT
-                                if protocol.state in ('device_id', 'network_key') else REPLY_WAIT)
+                            frame = await reply_or_resend()
                         except asyncio.TimeoutError:
                             failure_reason = ('association_session_changed' if generation != r.generation
                                               else 'association_transport_unavailable' if not r.transport.ready
@@ -474,9 +544,11 @@ class Commissioning:
                     r.store.db.execute('UPDATE journals SET detail=? WHERE id=?', (json.dumps(receipt['detail']), record))
                 # Protocol ACKs alone are insufficient: authenticate a fresh MCP reply.
                 try:
-                    if product == 81:
+                    if product in (81, 126):
+                        # Battery controllers sleep: wait for the owner's wake press, then ping once.
                         proof = next(j for j in r.store.journals() if j['id'] == record)
-                        await self._prove_anyplace(proof, generation)
+                        await (self._prove_anyplace(proof, generation) if product == 81
+                               else self._prove_sleeping_claim(proof, generation, product))
                     else:
                         token=ping_token(r.store)
                         await r.exchange(ping_command(target, token), lambda p: ping_match(p, target, token), timeout=5, generation=generation)
@@ -488,11 +560,11 @@ class Commissioning:
                 data["devices"].append({"device_id": target, "product_id": product, "name": name, "exposed": False})
                 # Atomic acceptance and journal completion: no ghost discovery on failure.
                 with r.store.transaction():
-                    if product == 81:
-                        self._sleeping_claim_admission(proof, generation)
+                    if product in (81, 126):
+                        self._sleeping_claim_admission(proof, generation, product)
                     r.store.set("inventory", data)
                     r.store.db.execute("UPDATE journals SET status='verified' WHERE id=? AND status='attempted'", (record,))
-                if product == 81:
+                if product in (81, 126):
                     self.progress[target] = {'phase': 'verified', 'uuid_hash': fingerprint}
                 from .lifecycle import reload_inventory
                 reload_inventory(r)
@@ -554,6 +626,8 @@ class Commissioning:
                 if current is not None and current['status'] == 'verified' and isinstance(error, Exception):
                     # The durable association already succeeded. Never report it
                     # as a failed claim that could invite a second association.
+                    from .lifecycle import publication_failed
+                    publication_failed(r)
                     return {"device_id": target, "associated": True, "exposed": False,
                             "model_verified": False, "controller_setup_complete": False,
                             "publication_pending": True, "requires_review": True}
@@ -606,6 +680,8 @@ class Commissioning:
                 reload_inventory(r)
             except Exception:
                 r.mesh_ready = False
+                from .lifecycle import publication_failed
+                publication_failed(r)
                 result.update(publication_pending=True, requires_review=True)
             return result
 
@@ -634,8 +710,11 @@ class Commissioning:
                         and original['detail'].get('inventory_complete') is True)
             if complete and original['detail'].get('product_id') in (81, 126):
                 return outcome('owner_wake_required', requires_review=True)
+            # A battery device is found only after a wake, which needs the owner; it stays manual.
             if not complete and not (pre_key_claim_profile(original) or rl4_public_key_claim_profile(original)
-                                     or a19_pre_address_claim_profile(original) or rl4_pre_network_key_claim_profile(original)):
+                                     or a19_pre_address_claim_profile(original) or rl4_pre_network_key_claim_profile(original)
+                                     or (no_key_claim_profile(original)
+                                         and original['detail'].get('product_id') not in BATTERY_MODELS)):
                 return outcome('unsafe_checkpoint', requires_review=True)
             waits = 0
             for _ in range(3 if complete else 1):
@@ -723,8 +802,7 @@ class Commissioning:
     def _light_retirement_scope(self, journal, inventory):
         """Recheck durable ownership/history; no new proof is inferred from a scan."""
         r = self.runtime
-        if (not (rl4_public_key_claim_profile(journal) or a19_pre_address_claim_profile(journal)
-                 or rl4_pre_network_key_claim_profile(journal))
+        if (not no_key_claim_profile(journal)
                 or r.capabilities.get('ordinary_claim') is not True
                 or journal['id'] not in r.claim_isolated
                 or r.store.inventory() != inventory
@@ -744,8 +822,9 @@ class Commissioning:
             detail = other['detail']
             if detail.get('uuid') != identity and detail.get('uuid_hash') != fingerprint:
                 continue
-            if (a19_pre_address_claim_profile(journal)
-                    and self._verified_a19_removal(other, identity, fingerprint, receipts, inventory)):
+            # An earlier completed pairing of the same device needs its own exact-UUID removal proof.
+            if self._verified_a19_removal(other, identity, fingerprint, receipts, inventory,
+                                          product=journal['detail']['product_id']):
                 continue
             if (detail.get('uuid') != identity or detail.get('uuid_hash') != fingerprint
                     or other['status'] != 'retired'
@@ -763,7 +842,9 @@ class Commissioning:
                         or proof['target'] != other['target'] or not isinstance(original, dict)
                         or dict(original, status='retired') != other
                         or not (pre_key_claim_profile(original) or rl4_public_key_claim_profile(original)
-                                or a19_pre_address_claim_profile(original) or rl4_pre_network_key_claim_profile(original))
+                                or a19_pre_address_claim_profile(original) or anyplace_public_key_claim_profile(original)
+                                or rl4_pre_network_key_claim_profile(original)
+                                or anyplace_pre_network_key_claim_profile(original) or no_key_claim_profile(original))
                         or p.get('uuid') != identity or p.get('uuid_hash') != fingerprint
                         or p.get('pre_key_only') is not True or p.get('owner_reset_declared') is not False
                         or p.get('reset_dispatched') is not False or p.get('association_retried') is not False
@@ -777,8 +858,8 @@ class Commissioning:
                 return False
         return True
 
-    def _verified_a19_removal(self, claim, identity, fingerprint, receipts, inventory):
-        """A completed prior A19 claim needs its exact-UUID removal proof.
+    def _verified_a19_removal(self, claim, identity, fingerprint, receipts, inventory, product=134):
+        """A completed prior claim of any model needs its exact-UUID removal proof.
 
         Cloud/owner-confirmed removal has no prior UUID proof and never qualifies.
         A retirement flag, disconnected target, name, MAC or hash alone cannot
@@ -791,7 +872,7 @@ class Commissioning:
                 or target not in r.store.get('retired_addresses',[])
                 or target in r.core.devices or any(row['device_id']==target for row in inventory['devices'])
                 or d.get('uuid')!=identity or type(d.get('uuid_hash')) is not int or d['uuid_hash']!=fingerprint
-                or type(d.get('product_id')) is not int or d['product_id']!=134
+                or type(d.get('product_id')) is not int or d['product_id']!=product
                 or d.get('association_complete') is not True or d.get('inventory_complete') is not True
                 or d.get('association_phase')!='network_key'
                 or type(d.get('submissions_attempted')) is not int or d['submissions_attempted']!=12
@@ -802,7 +883,7 @@ class Commissioning:
             if (proof.get('kind')!='remove' or proof.get('status')!='verified' or proof.get('target')!=target
                     or p.get('claim')!=claim['id'] or p.get('uuid')!=identity
                     or type(p.get('uuid_hash')) is not int or p['uuid_hash']!=fingerprint
-                    or type(p.get('product_id')) is not int or p['product_id']!=134
+                    or type(p.get('product_id')) is not int or p['product_id']!=product
                     or p.get('identity_source') not in (None,'local_claim')
                     or p.get('verification_proof') is not None):
                 continue
@@ -811,7 +892,7 @@ class Commissioning:
                 continue
             matching=[row for row in backup['devices'] if isinstance(row,dict) and row.get('device_id')==target]
             if (len(matching)==1 and type(matching[0].get('product_id')) is int
-                    and matching[0]['product_id']==134):
+                    and matching[0]['product_id']==product):
                 return True
         return False
 
@@ -845,10 +926,10 @@ class Commissioning:
                     and not any(j['kind'] == 'claim' and j['status'] == 'verified' for j in r.store.journals()))
         direct_reset = bootstrap_scope()
         inventory_before = copy.deepcopy(r.store.inventory())
-        pre_network_key = pre_key and rl4_pre_network_key_claim_profile(journal)
-        # These explicit profiles prove the network key was never dispatched.
-        a19_pre_address = pre_key and a19_pre_address_claim_profile(journal)
-        light_retirement = pre_key and (rl4_public_key_claim_profile(journal) or a19_pre_address or pre_network_key)
+        # This profile proves the network key was never dispatched, for every pairable model.
+        light_retirement = pre_key and no_key_claim_profile(journal)
+        product = journal['detail'].get('product_id')
+        phase = journal['detail'].get('association_phase')
         if pre_key:
             if light_retirement:
                 if not self._light_retirement_scope(journal, inventory_before):
@@ -857,9 +938,10 @@ class Commissioning:
                 raise ValueError('Only a proven first-RL4 or supported pre-key light attempt can retire without reset')
         identity = journal['detail'].get('uuid')
         fingerprint = uuid_hash(self._identity(identity))
-        if not direct_reset and not light_retirement and (not r.capabilities.get('claim_reset_recovery')
-                or not wired_reset_profile(identity, journal['detail']['product_id'])):
-            raise ValueError('Reset recovery is restricted to qualified wired or empty first-device bootstrap scope')
+        # Where the key may have been sent, only the owner's physical reset plus the fresh exact
+        # sighting below clears the attempt. Every pairable model is treated the same way.
+        if not direct_reset and not light_retirement and not owner_reset_claim_profile(journal):
+            raise ValueError('Reset recovery needs a coherent claim receipt for a pairable model')
         if journal['detail'].get('uuid_hash') != fingerprint or journal['target'] in r.core.devices:
             raise ValueError('Claim identity or inventory conflicts with recovery')
         if r.operation.locked() or any(j['id'] != identifier for j in r.store.journals(pending=True)):
@@ -869,7 +951,8 @@ class Commissioning:
             # prior observations before collecting this explicit recovery proof.
             r.session()
         generation = r.generation
-        observations = await self.discover()
+        # A battery device advertises only while awake; the owner wakes it during a longer scan.
+        observations = await (self.discover(15) if product in BATTERY_MODELS else self.discover())
         matches = [row for row in observations if row['uuid_hash'] == fingerprint]
         if (self.scan_truncated or r.store.get('unpaired_history_full', False)
                 or fingerprint in r.store.get('unpaired_hash_conflicts', [])
@@ -905,19 +988,18 @@ class Commissioning:
                          'reset_dispatched': False, 'association_retried': False,
                          'recovery_schema': 'claim-retirement-v1', 'observation_generation': generation,
                          'observation_ms': r.clock()}
-                if pre_network_key:
-                    proof.update(recovery_schema='claim-pre-network-key-retirement-v1',
-                                 dispatch_profile='rl4-pre-network-key-8-through-10',
-                                 device_id_dispatched=journal['detail']['association_phase'] == 'device_id',
-                                 network_key_dispatched=False, isolated_previous_worker=True)
-                elif a19_pre_address and journal['detail']['association_phase'] == 'association':
-                    proof.update(dispatch_profile='a19-initial-association-1', device_id_dispatched=False,
-                                 network_key_dispatched=False, isolated_previous_worker=True)
-                elif light_retirement:
-                    proof.update(recovery_schema='claim-public-key-retirement-v1',
-                                 dispatch_profile='a19-public-key-2-through-7' if a19_pre_address else 'rl4-public-key-2-through-7',
-                                 device_id_dispatched=False, network_key_dispatched=False,
-                                 isolated_previous_worker=True)
+                if light_retirement:
+                    model = {93: 'rl4', 134: 'a19', 81: 'anyplace'}.get(product, 'model-%d' % product)
+                    if phase in ('confirm', 'random', 'device_id'):
+                        proof.update(recovery_schema='claim-pre-network-key-retirement-v1',
+                                     dispatch_profile=model + '-pre-network-key-8-through-10',
+                                     device_id_dispatched=phase == 'device_id')
+                    elif phase == 'association':
+                        proof.update(dispatch_profile=model + '-initial-association-1', device_id_dispatched=False)
+                    else:
+                        proof.update(recovery_schema='claim-public-key-retirement-v1',
+                                     dispatch_profile=model + '-public-key-2-through-7', device_id_dispatched=False)
+                    proof.update(network_key_dispatched=False, isolated_previous_worker=True)
                 r.store.db.execute('INSERT INTO journals VALUES (?,?,?,?,?)',
                                    (proof_id, 'claim_pre_key' if pre_key else 'claim_reset', target, 'verified', json.dumps(proof)))
                 r.store.set('retired_claims', sorted(set(r.store.get('retired_claims', [])) | {identifier}))
@@ -929,5 +1011,7 @@ class Commissioning:
                 r.session()
             except Exception:
                 r.mesh_ready = False
+                from .lifecycle import publication_failed
+                publication_failed(r)
                 result.update(publication_pending=True, requires_review=True)
             return result

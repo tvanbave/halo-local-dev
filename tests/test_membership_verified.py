@@ -25,6 +25,8 @@ class GroupTransport(service.FakeTransport):
         self.fail_after_write = False
         self.ignore_write = False
         self.missing_target = None
+        # Lights answer a group setter; the bridge treats the reply only as a hint.
+        self.setter_reply = True
 
     async def send(self, frame):
         p = decrypt_mcp(frame, KEY)
@@ -43,6 +45,8 @@ class GroupTransport(service.FakeTransport):
                     table[table.index(group)] = 0
             if self.fail_after_write:
                 raise RuntimeError('synthetic loss after physical change')
+            if self.setter_reply:
+                self.reply(target, bytes([payload[0], 3, 0, 0]))
             return
         if payload[0] == 4:
             self.group_counts += 1
@@ -152,12 +156,21 @@ class VerifiedMembershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.journals(), [])
         self.assertEqual(self.transport.mutations, [])
 
-    async def test_different_rounds_refuse_before_write(self):
-        self.transport.on_count = lambda count: self.transport.tables[40003].__setitem__(0, 293) if count == 2 else None
-        with self.assertRaises(RuntimeError):
+    async def test_table_that_keeps_changing_refuses_before_write(self):
+        # Reads stop after a bounded number of rounds that never agree twice in a row.
+        self.transport.on_count = lambda count: self.transport.tables[40003].__setitem__(0, 293 if count % 2 else 0)
+        with self.assertRaisesRegex(RuntimeError, 'did not settle'):
             await self.member.change(40003, 291, True)
+        self.assertEqual(self.transport.group_counts, 4)
         self.assertEqual(self.store.journals(), [])
         self.assertEqual(self.transport.mutations, [])
+
+    async def test_one_change_between_rounds_is_read_until_stable_before_write(self):
+        self.transport.on_count = lambda count: self.transport.tables[40003].__setitem__(0, 293) if count == 2 else None
+        result = await self.member.change(40003, 291, True)
+        self.assertTrue(result['desired_matched'])
+        self.assertEqual(self.transport.mutations, [(40003, 291, True)])
+        self.assertEqual(self.store.journals()[0]['detail']['baseline_table']['groups'], [293])
 
     async def test_duplicate_and_invalid_groups_refuse(self):
         for table in ([293, 293], [1]):

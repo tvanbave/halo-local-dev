@@ -63,6 +63,54 @@ function fixture(model=91, mode='ha') {
   }
   ok('Both dimmer types change native or HA mode with one reviewed assignment');
 
+  // A newly paired dimmer has no destination: the review needs no tap and confirms with baseline target 0.
+  {
+    const f=fixture(81,'native');
+    f.view.control_configuration={state:'not_configured',configured:false,mode:null,group:null,transaction:null};
+    f.view.observed_target=null;
+    f.handler((url,body)=>{
+      if(url==='/api/dimmer/preview')return {target:40001,mode:'native',group:body.group,revision,unassigned:true,
+        baseline:{target:0,observed_ms:900,target_generation:0},valid_for_ms:60000};
+      if(url==='/api/dimmer/configure')return {accepted:true,job_id:'job-one'};
+      throw Error('Unexpected request');
+    });
+    assert(f.run('dimmerControlDetails(dev(40001),keypadView(40001))').includes('Choose what it controls'));
+    f.run('openDimmerControl(40001)');
+    assert(f.html().includes('no destination yet, so Review change does not need a tap'));
+    f.elements['#dimmerControlMode'].value='native';f.elements['#dimmerControlGroup'].value='301';f.run('changeDimmerControlChoice()');
+    assert(f.elements['#dimmerControlStatus'].textContent.includes('no tap is needed to review'));
+    const pending=f.run('previewDimmerControl()');
+    assert(!f.elements['#dimmerControlStatus'].textContent.includes('Tap On on the dimmer now'));
+    await pending;
+    assert(f.run('dimmerControlReviewValid(dimmerControlReview)'));
+    assert(f.elements['#dimmerControlStatus'].textContent.includes('no destination yet, so no tap was needed'));
+    assert(f.elements['#dimmerControlStatus'].textContent.includes('Wake-Up'));
+    f.run('confirmDimmerControl()');await new Promise(setImmediate);
+    assert.deepEqual(f.calls[1].body.baseline,{target:0,observed_ms:900,target_generation:0});
+    const g=fixture(81,'native');
+    g.view.control_configuration={state:'not_configured',configured:false,mode:null,group:null,transaction:null};g.view.observed_target=null;
+    g.handler(url=>({target:40001,mode:'native',group:301,revision,unassigned:true,baseline:{target:0,observed_ms:900,target_generation:0},valid_for_ms:60000}));
+    g.run('openDimmerControl(40001)');g.elements['#dimmerControlMode'].value='native';g.elements['#dimmerControlGroup'].value='301';
+    await g.run('previewDimmerControl()');
+    g.view.observed_target={baseline:{target:300,observed_ms:950,target_generation:0},valid_for_ms:15000};
+    assert.equal(g.run('dimmerControlReviewValid(dimmerControlReview)'),false,'a tap heard after review ends the no-destination review');
+  }
+  ok('A new dimmer with no destination reviews without a tap');
+
+  {
+    const f=fixture(81,'native');f.run('openDimmerControl(40001)');
+    assert(f.html().includes('The change finishes as soon as the bridge sees that tap go to the new destination') && !f.html().includes('Operations'));
+    f.elements['#dimmerControlMode'].value='native';f.elements['#dimmerControlGroup'].value='301';
+    await f.run('previewDimmerControl()');f.run('confirmDimmerControl()');await new Promise(setImmediate);
+    f.S.status.jobs[40001]={id:'job-one',state:'completed',result:{transaction:'done-control',mode:'native',group:301,
+      desired_behavior_observed:true,acceptance_required:false,accepted_observed_behavior:true,assignment_read_back:false}};
+    f.run('settleAccessoryRequests()');
+    const r=f.run('accessoryRequests.get(40001)');
+    assert.equal(r.review,false);assert.equal(r.completed,true);
+    assert(r.message.includes('Done. The dimmer now controls Study'),r.message);
+  }
+  ok('A change the bridge finished on the test tap shows done, with no Operations step');
+
   let f=fixture(91,'native');f.S.status.mqtt_ready=false;
   f.run('openDimmerControl(40001)');f.elements['#dimmerControlGroup'].value='301';
   await f.run('previewDimmerControl()');assert(f.run('dimmerControlReviewValid(dimmerControlReview)'));
@@ -140,5 +188,29 @@ function fixture(model=91, mode='ha') {
     if(model===126)assert(html.includes('wake prompt'));
   }
   ok('Wired and battery keypads expose per-button modes with native control independent of MQTT');
+  f=fixture(81,'ha');f.run('openDimmerControl(40001)');
+  assert(f.html().includes('Choose Review change, then tap On'));
+  f.elements['#dimmerControlMode'].value='native';f.elements['#dimmerControlGroup'].value='301';f.view.observed_target=null;
+  const heard={target:24575,observed_ms:900,target_generation:2};let waiting='';
+  f.run('refreshes=0;refreshSnapshot=async()=>{refreshes++;keypadView(40001).observed_target={baseline:'+JSON.stringify(heard)+',valid_for_ms:14000};}');
+  f.handler(url=>{
+    if(url!=='/api/dimmer/preview')throw Error('Unexpected request');
+    waiting=f.elements['#dimmerControlStatus'].textContent;
+    return {target:40001,mode:'native',group:301,revision,baseline:{...heard},valid_for_ms:14000};
+  });
+  await f.run('previewDimmerControl()');
+  assert(waiting.includes('Tap On on the dimmer now'),waiting);
+  assert.equal(f.calls[0].body.wait_ms,20000);
+  assert.equal(f.run('refreshes'),1,'a tap heard while waiting refreshes the snapshot');
+  assert(f.run('dimmerControlReviewValid(dimmerControlReview)'));
+  ok('Review waits for the tap and becomes confirmable once the page sees it');
+
+  f=fixture(81,'ha');f.run('openDimmerControl(40001)');
+  f.elements['#dimmerControlMode'].value='native';f.elements['#dimmerControlGroup'].value='301';
+  f.handler(()=>{throw Error('That lighting group no longer exists. Choose another group.');});
+  await f.run('previewDimmerControl()');
+  assert.equal(f.elements['#dimmerControlStatus'].textContent,'No change sent. That lighting group no longer exists. Choose another group.');
+  assert(!f.run('dimmerControlReviewValid(dimmerControlReview)'));
+  ok('A refused review shows the bridge reason without a misleading tap hint');
   console.log(JSON.stringify({passed:true,checks}));
 })().catch(error=>{console.error(error);process.exit(1);});

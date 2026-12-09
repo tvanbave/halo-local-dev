@@ -13,6 +13,13 @@ def table(targets=(65535, 500, 501, 502)):
     return snapshot(bytes([4, 48, 0, sum(t != 65535 for t in targets), 4]), rows)
 
 
+
+
+def waiting_setup(journals):
+    pending = [j['id'] for j in journals if j['kind'] == 'anyplace_setup'
+               and j['status'] in ('prepared', 'attempted', 'uncertain')]
+    return pending[0] if len(pending) == 1 else None
+
 class ControllerWorkflowTests(unittest.TestCase):
     def view(self, model=127, **kwargs):
         return controller_workflow({'device_id': 32900, 'product_id': model, 'exposed': True}, **kwargs)
@@ -358,7 +365,8 @@ class ControllerWorkflowTests(unittest.TestCase):
                 args['groups'].extend(current['groups'])
                 value = self.view(81, **args)
                 self.assertEqual(value['anyplace_ha']['state'], 'needs_review')
-                self.assertIsNone(value['anyplace_ha']['transaction'])
+                # Only an unfinished setup is offered to finish with a test tap.
+                self.assertEqual(value['anyplace_ha']['transaction'], waiting_setup(args['journals']))
 
     def test_anyplace_receipt_survives_reconnect_without_claiming_fresh_input_or_isolation(self):
         args = self.anyplace_setup_evidence()
@@ -405,7 +413,7 @@ class ControllerWorkflowTests(unittest.TestCase):
                     detail['reservation'][key] = value
                 status = self.view(81, **args)['anyplace_ha']
                 self.assertEqual(status['state'], 'needs_review')
-                self.assertIsNone(status['transaction'])
+                self.assertEqual(status['transaction'], waiting_setup(args['journals']))
         args = self.anyplace_setup_evidence()
         args['journals'] = []
         self.assertEqual(self.view(81, local_mode=True, **args)['anyplace_ha']['state'], 'not_configured')

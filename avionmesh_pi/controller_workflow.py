@@ -7,7 +7,7 @@ from .keypad import snapshot
 from .keypad_ownership import owned_assignments, owned_targets, stored_tables
 from .dimmer_control import dimmer_control_status, dimmer_identity, imported_dimmer_source
 from .anyplace import cancelled_setups_allow_new
-from .accessory import fresh_native_claim
+from .accessory import fresh_native_claim, never_sent
 from .protocol import Packet, decode_controller
 
 MODELS = {127: 'Wired Scene Keypad', 126: 'Battery Scene Keypad',
@@ -15,14 +15,21 @@ MODELS = {127: 'Wired Scene Keypad', 126: 'Battery Scene Keypad',
 PENDING = ('prepared', 'attempted', 'uncertain')
 
 
+def _waiting(setups):
+    """The one unfinished setup a device card can finish in place, if there is exactly one."""
+    pending = [j for j in setups if j.get('status') in PENDING]
+    return pending[0]['id'] if len(pending) == 1 else None
+
+
 def accessory_ha_status(target, journals, groups, retired_claims, observed):
     """Describe retained setup evidence; a group name alone never establishes ownership."""
-    setups = [j for j in journals if j['kind'] == 'accessory_setup' and j['target'] == target]
+    setups = [j for j in journals if j['kind'] == 'accessory_setup' and j['target'] == target
+              and not never_sent(j)]
     result = {'state': 'not_configured', 'target': None, 'transaction': None,
               'observed_in_session': False, 'assignment_read_back': False}
     if not setups:
         return result
-    result['state'] = 'needs_review'
+    result.update(state='needs_review', transaction=_waiting(setups))
     if len(setups) != 1 or setups[0]['status'] != 'verified':
         return result
     setup = setups[0]
@@ -45,12 +52,13 @@ def accessory_ha_status(target, journals, groups, retired_claims, observed):
 
 def accessory_native_status(target, journals, groups, retired_claims, observed, *, retired_addresses=()):
     """Describe exact retained behavior evidence, not a stored assignment read."""
-    setups = [j for j in journals if j['kind'] == 'accessory_native_setup' and j['target'] == target]
+    setups = [j for j in journals if j['kind'] == 'accessory_native_setup' and j['target'] == target
+              and not never_sent(j)]
     result = {'state':'not_configured', 'target':None, 'transaction':None,
               'observed_in_session':False, 'assignment_read_back':False}
     if not setups:
         return result
-    result['state'] = 'needs_review'
+    result.update(state='needs_review', transaction=_waiting(setups))
     if len(setups) != 1 or setups[0]['status'] != 'verified':
         return result
     setup = setups[0]
@@ -106,7 +114,7 @@ def anyplace_ha_status(target, journals, groups, retired_claims, observed, *, ta
                   (j['kind'].endswith('_setup') or j['kind'] in ('dimmer_edit', 'keypad_edit'))]
     if not operations:
         return result
-    result['state'] = 'needs_review'
+    result.update(state='needs_review', transaction=_waiting([j for j in operations if j['kind'] == 'anyplace_setup']))
     setups = [j for j in operations if j['kind'] == 'anyplace_setup' and j['status'] == 'verified']
     if len(setups) > 1:
         return result
@@ -116,7 +124,7 @@ def anyplace_ha_status(target, journals, groups, retired_claims, observed, *, ta
             groups=groups, known_targets=known_targets, target_sources=target_sources, dimmer_token=dimmer_token):
         return result
     if setup is None:
-        result['state'] = 'not_configured'
+        result.update(state='not_configured', transaction=None)
         return result
     detail = setup.get('detail', {})
     reservation = detail.get('reservation', {})
@@ -197,7 +205,8 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
         claim = any(j['kind'] == 'claim' and j['target'] == target and j['status'] == 'verified'
                     and j['id'] not in retired_claims and j.get('detail', {}).get('product_id') == 91
                     for j in journals)
-        if target == 32898 or not claim or any(j['kind'] in ('accessory_setup','accessory_native_setup','dimmer_edit') and j['target'] == target for j in journals):
+        if target == 32898 or not claim or any(j['kind'] in ('accessory_setup','accessory_native_setup','dimmer_edit') and j['target'] == target
+                                                and not never_sent(j) for j in journals):
             setup_reason = 'fresh_retained_claim_required'
     elif model == 81:
         claim = _anyplace_claim(target, journals, retired_claims)

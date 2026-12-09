@@ -402,11 +402,12 @@ function fixture() {
         }
         await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));await p.waitForTimeout(180);
       }
-      assert(await p.evaluate(()=>accessoryRequests.get(40003).review));
+      // A saved setup whose Home Assistant refresh is still running needs nothing from the owner.
+      assert.equal(await p.evaluate(()=>accessoryRequests.get(40003).review),failure!=='publication-pending');
       await p.evaluate(()=>openAnyplaceSetup(40003));
       assert.equal(await p.getByRole('button',{name:'Start experimental setup',exact:true}).count(),0);
       assert.equal(s.calls.filter(c=>c.path==='/api/controller/setup').length,1);
-      if(failure==='publication-pending')assert(await p.getByText(/Observed assignment behavior was saved, but the publication refresh needs review/).isVisible());
+      if(failure==='publication-pending')assert(await p.getByText(/Setup is saved\. The bridge is finishing its Home Assistant update on its own/).isVisible());
     });
   }
   await scenario('anyplace-accepted-job-survives-refresh-failure',async(p,s)=>{
@@ -490,7 +491,7 @@ function fixture() {
     s.snapshot.controllers[0].actions.setup_ha={enabled:false,reason:'fresh_retained_claim_required'};
     await p.reload();await p.waitForFunction(()=>S.synced);
     await p.evaluate(()=>openDrawer('device',40003));
-    await p.getByText(/Previous Anyplace setup needs review/).waitFor();
+    await p.getByText(/Setup is waiting for a test tap/).waitFor();
     assert.equal(await p.getByRole('button',{name:'Set up experimental HA control',exact:true}).count(),0);
     await p.evaluate(()=>openAnyplaceSetup(40003));
     assert(!s.calls.some(c=>c.path==='/api/controller/setup'));
@@ -1474,7 +1475,7 @@ function fixture() {
     await p.locator('#createGroupSubmit').click();await p.locator('#applyGroupMembers').waitFor();
     assert(await p.locator('#applyGroupMembers').isDisabled(),'33 lights must not exceed API batch limit');
     await p.getByLabel('Lamp 34',{exact:true}).uncheck();assert(await p.locator('#applyGroupMembers').isEnabled());
-    s.handlers['/api/rooms/membership']=({send})=>send({physical_memberships_verified:false,message:'Stopped for review.',rows:[{target:40001,status:'needs_readback',transaction:'receipt-room'}]});
+    s.handlers['/api/rooms/membership']=({send})=>{s.snapshot.status.pending_transactions=1;send({physical_memberships_verified:false,message:'Stopped for review.',rows:[{target:40001,status:'needs_readback',transaction:'receipt-room'}]});};
     await p.locator('#applyGroupMembers').click();await p.getByText(/Needs readback/).waitFor();
     assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
     await reviewMembershipReceipt(p,s,'receipt-room');
@@ -1508,16 +1509,49 @@ function fixture() {
     assert(!s.calls.some(c=>c.path==='/api/rooms/membership'));
   });
   await scenario('partial-results-no-retry',async(p,s)=>{
-    s.handlers['/api/rooms/membership']=({send})=>send({physical_memberships_verified:false,message:'Stopped; nothing resumes automatically.',rows:[{target:40001,status:'needs_readback',transaction:'receipt-1'},{target:40002,status:'not_attempted'}]});
+    s.handlers['/api/rooms/membership']=({send})=>{s.snapshot.status.pending_transactions=1;send({physical_memberships_verified:false,message:'Stopped; nothing resumes automatically.',rows:[{target:40001,status:'needs_readback',transaction:'receipt-1'},{target:40002,status:'not_attempted'}]});};
     await group(p);await p.getByRole('button',{name:'Add lights',exact:true}).click();await p.getByLabel('Theatre 1',{exact:true}).check();await p.getByLabel('Theatre 2',{exact:true}).check();
     await p.locator('#applyGroupMembers').click();await p.getByText(/Needs readback/).waitFor();assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
     assert(await p.getByText(/Not attempted/).isVisible());
+    assert.equal(await p.getByRole('button',{name:/remaining/}).count(),0,'no follow-up while the receipt is unresolved');
+    // A later snapshot that still has the receipt keeps the group blocked.
+    await p.evaluate(()=>refreshSnapshot(true));await p.evaluate(()=>render());
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
     await reviewMembershipReceipt(p,s,'receipt-1');
     assert.equal(s.calls.filter(c=>c.path==='/api/rooms/membership').length,1);
+  });
+  await scenario('reviewed-receipt-unblocks-group-without-reload',async(p,s)=>{
+    // 2026-11-25: the first light needed review, the second was skipped, and Add lights stayed disabled until reload.
+    s.handlers['/api/rooms/membership']=({send,body})=>{
+      if(s.calls.filter(c=>c.path==='/api/rooms/membership').length===1){s.snapshot.status.pending_transactions=1;return send({physical_memberships_verified:false,message:'Stopped; nothing resumes automatically.',rows:[{target:40001,status:'needs_readback',transaction:'receipt-1'},{target:40002,status:'not_attempted'}]});}
+      send({physical_memberships_verified:true,message:'Selected lights have verified physical membership.',rows:(body.targets||[]).map(t=>({target:t,status:'verified'}))});};
+    await group(p);await p.getByRole('button',{name:'Add lights',exact:true}).click();await p.getByLabel('Theatre 1',{exact:true}).check();await p.getByLabel('Theatre 2',{exact:true}).check();
+    await p.locator('#applyGroupMembers').click();await p.getByText(/Needs readback/).waitFor();
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
+    // Operations review verified the first light: the bridge reports nothing unfinished.
+    s.snapshot.status.pending_transactions=0;s.snapshot.inventory.groups[0].members.push(40001);
+    await p.evaluate(()=>refreshSnapshot(true));await p.evaluate(()=>render());
+    await p.getByText('No unfinished operations remain. You can make another change.').waitFor();
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isEnabled());
+    await p.getByRole('button',{name:'Add the remaining light',exact:true}).click();
+    await p.getByRole('heading',{name:/^Add lights to/}).waitFor();
+    assert(await p.getByLabel('Theatre 2',{exact:true}).isChecked(),'skipped light is preselected');
+    assert.equal(await p.getByLabel('Theatre 1',{exact:true}).count(),0,'already-added light is not offered again');
+    await p.locator('#applyGroupMembers').click();await p.getByText(/Selected lights have verified physical membership/).waitFor();
+    const sent=s.calls.filter(c=>c.path==='/api/rooms/membership');assert.equal(sent.length,2);assert.deepEqual(sent[1].body.targets,[40002]);
   });
   await scenario('lost-membership-response-no-retry',async(p,s)=>{
     s.handlers['/api/rooms/membership']=({route})=>route.abort();await group(p);await p.getByRole('button',{name:'Add lights',exact:true}).click();await p.getByLabel('Theatre 1',{exact:true}).check();await p.locator('#applyGroupMembers').click();
     await p.getByText(/Membership was not confirmed/).waitFor();assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());assert.equal(s.calls.filter(c=>c.path==='/api/rooms/membership').length,1);
+    // A lost response stays blocked through automatic refreshes until the person checks again.
+    await p.evaluate(()=>refreshSnapshot(true));await p.evaluate(()=>render());
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
+    s.snapshot.status.pending_transactions=1;await p.getByRole('button',{name:'Check bridge again',exact:true}).click();
+    await p.getByText('The bridge still has unfinished work. Review Operations first.').waitFor();
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
+    s.snapshot.status.pending_transactions=0;await p.getByRole('button',{name:'Check bridge again',exact:true}).click();
+    await p.getByText('No unfinished operations remain. You can make another change.').waitFor();
+    assert(await p.getByRole('button',{name:'Add lights',exact:true}).isEnabled());assert.equal(s.calls.filter(c=>c.path==='/api/rooms/membership').length,1);
   });
   await scenario('background-contention-not-started-can-be-reviewed-again',async(p,s)=>{
     s.handlers['/api/rooms/membership']=({send})=>send({error:'background_read_busy',message:'The bridge is finishing a state read. No requested operation was started.',operation_started:false,requires_review:false,retry_allowed:false},409);
@@ -1527,7 +1561,7 @@ function fixture() {
     await p.screenshot({path:path.join(evidence,'membership-not-started.png'),fullPage:true});
   });
   await scenario('pending-operation-stays-blocked-with-no-new-membership',async(p,s)=>{
-    s.handlers['/api/rooms/membership']=({send})=>send({error:'pending_operation',message:'An unfinished operation needs review. This request was not started.',operation_started:false,requires_review:true,retry_allowed:false},409);
+    s.handlers['/api/rooms/membership']=({send})=>{s.snapshot.status.pending_transactions=1;send({error:'pending_operation',message:'An unfinished operation needs review. This request was not started.',operation_started:false,requires_review:true,retry_allowed:false},409);};
     await group(p);await p.getByRole('button',{name:'Add lights',exact:true}).click();await p.getByLabel('Theatre 1',{exact:true}).check();await p.locator('#applyGroupMembers').click();
     await p.getByText(/Group change not started/).waitFor();assert(await p.getByRole('button',{name:'Add lights',exact:true}).isDisabled());
     assert(await p.getByRole('button',{name:'Review Operations',exact:true}).isVisible());assert.equal(s.calls.filter(c=>c.path==='/api/rooms/membership').length,1);
@@ -1784,7 +1818,7 @@ function fixture() {
     Object.assign(s.snapshot.status,{mqtt_enabled:false,mqtt_ready:false});
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     await p.getByRole('button',{name:'Choose direct group',exact:true}).click();
-    const select=p.getByLabel('Lighting group',{exact:true});
+    const select=p.getByLabel('Group or light',{exact:true});
     await select.selectOption('300');
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     assert.equal(await select.inputValue(),'300');
@@ -1805,6 +1839,37 @@ function fixture() {
     await p.getByText(/Direct group setup completed/).waitFor();
     assert(!await p.getByRole('button',{name:'Set up Home Assistant control',exact:true}).count());
     await p.screenshot({path:path.join(evidence,'native-dimmer.png'),fullPage:true});
+  });
+  await scenario('fresh-accessory-single-light',async(p,s)=>{
+    // dev100: a light without a group of its own gets one, then the dimmer setup continues on it.
+    await accessory(p,s);
+    s.snapshot.inventory.groups[0].members=[40001,40002];
+    s.snapshot.controllers[0].actions.setup_native={enabled:true,reason:'available'};
+    s.snapshot.controllers[0].accessory_native={state:'not_configured'};
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByRole('button',{name:'Choose direct group',exact:true}).click();
+    const select=p.getByLabel('Group or light',{exact:true});
+    assert.equal(await p.locator('#accessoryGroup optgroup[label="Single light"] option').count(),2);
+    await select.selectOption('light:40002');
+    await p.getByText(/Theatre 2 is not in a group of its own yet/).waitFor();
+    await p.screenshot({path:path.join(evidence,'single-light-choice.png'),fullPage:true});
+    s.handlers['/api/controller/setup-native']=({body,send})=>{
+      assert.deepEqual(body,{target:40003,group:301});
+      return send({accepted:true,job_id:'native-light'},202);
+    };
+    await p.getByRole('button',{name:'Create its group',exact:true}).click();
+    await p.waitForFunction(()=>document.querySelector('#accessoryGroup')?.value==='301');
+    assert(await p.getByRole('button',{name:'Start direct setup',exact:true}).isVisible());
+    assert.deepEqual(s.calls.filter(c=>['/api/metadata','/api/rooms/membership'].includes(c.path)||/^\/api\/(controller|dimmer)\//.test(c.path)).map(c=>c.path),
+      ['/api/metadata','/api/rooms/membership'],'the group comes first; nothing is sent to the dimmer yet');
+    assert.equal(s.calls.find(c=>c.path==='/api/metadata').body.name,'Theatre 2');
+    assert.deepEqual(s.calls.find(c=>c.path==='/api/rooms/membership').body,{targets:[40002],group:301,member:true});
+    assert(s.dialogs.some(m=>m.includes('Create the group “Theatre 2” and add Theatre 2 to it?')));
+    assert.equal(await p.locator('#accessoryGroup option:checked').textContent(),'Theatre 2');
+    await p.screenshot({path:path.join(evidence,'single-light-group-ready.png'),fullPage:true});
+    await p.getByRole('button',{name:'Start direct setup',exact:true}).click();
+    await p.getByText(/Setup accepted\. Wait for the button prompt/).waitFor();
+    assert.equal(s.calls.filter(c=>c.path==='/api/controller/setup-native').length,1);
   });
   const configuredDimmer = async(p,s,model,mode) => {
     await (model===81?anyplace:accessory)(p,s);
@@ -1830,8 +1895,8 @@ function fixture() {
     Object.assign(s.snapshot.status,{mqtt_enabled:false,mqtt_ready:false});
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
-    await p.getByLabel('Lighting group',{exact:true}).selectOption('301');
-    const select=p.getByLabel('Lighting group',{exact:true});await select.focus();await select.press('Space');
+    await p.getByLabel('Group or light',{exact:true}).selectOption('301');
+    const select=p.getByLabel('Group or light',{exact:true});await select.focus();await select.press('Space');
     await p.evaluate(()=>window.reviewGroupNode=document.querySelector('#dimmerControlGroup'));
     for(let i=0;i<3;i++){
       s.snapshot.controllers[0].observed_target.valid_for_ms-=100;
@@ -1843,7 +1908,7 @@ function fixture() {
     if(!await p.locator('#dimmerControlMode').count()){
       // Escape may close the native popup and the dialog on some platforms.
       await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
-      await p.getByLabel('Lighting group',{exact:true}).selectOption('301');
+      await p.getByLabel('Group or light',{exact:true}).selectOption('301');
     }
     assert(!await p.locator('#dimmerControlGroup option[value="24575"]').count());
     await p.getByRole('button',{name:'Review change',exact:true}).click();
@@ -1865,7 +1930,7 @@ function fixture() {
       v.observed_target=null;
       await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
       await p.getByRole('button',{name:'Switch to Home Assistant only'}).click();
-      assert(!await p.getByLabel('Lighting group',{exact:true}).isVisible());
+      assert(!await p.getByLabel('Group or light',{exact:true}).isVisible());
       assert(!await p.getByRole('button',{name:'Set up direct group'}).count());
       assert(await p.getByRole('button',{name:'Review change'}).isDisabled());
       assert(await p.getByRole('button',{name:'Confirm change'}).isDisabled());
@@ -1885,7 +1950,7 @@ function fixture() {
     await configuredDimmer(p,s,91,'native');
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
     await p.getByLabel('Control mode',{exact:true}).selectOption('ha');
-    assert(!await p.getByLabel('Lighting group',{exact:true}).isVisible());
+    assert(!await p.getByLabel('Group or light',{exact:true}).isVisible());
     await p.getByRole('button',{name:'Review change',exact:true}).click();
     await p.waitForFunction(()=>!document.querySelector('#dimmerControlApply').disabled);
     await p.getByRole('button',{name:'Confirm change',exact:true}).click();
@@ -1912,7 +1977,7 @@ function fixture() {
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
     await p.getByLabel('Control mode',{exact:true}).selectOption('native');
-    await p.getByLabel('Lighting group',{exact:true}).selectOption('301');
+    await p.getByLabel('Group or light',{exact:true}).selectOption('301');
     assert(await p.getByText(/Switching to direct control does not disable an existing HA automation/).isVisible());
     assert(await p.getByText(/small Wake-Up button on the bottom once immediately/).isVisible());
     await p.getByRole('button',{name:'Review change',exact:true}).click();
@@ -1928,7 +1993,7 @@ function fixture() {
     await configuredDimmer(p,s,91,'ha');
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
     await p.getByLabel('Control mode',{exact:true}).selectOption('native');
-    await p.getByLabel('Lighting group',{exact:true}).selectOption('301');
+    await p.getByLabel('Group or light',{exact:true}).selectOption('301');
     await p.getByRole('button',{name:'Review change',exact:true}).click();
     await p.waitForFunction(()=>!document.querySelector('#dimmerControlApply').disabled);
     await p.evaluate(()=>{dimmerControlReview.deadline=Date.now()-1;confirmDimmerControl();});
@@ -1964,7 +2029,7 @@ function fixture() {
     s.snapshot.status.jobs[40003]={id:'mode-change',state:'needs_review',result:{transaction:'timeout-receipt',mode:'ha',group:24574}};
     s.snapshot.status.pending_transactions=1;s.snapshot.controllers[0].control_configuration.state='needs_review';
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
-    await p.getByText(/Setup is not confirmed/).waitFor();
+    await p.getByText(/Setup is not finished: the bridge did not see the test tap/).waitFor();
     assert.equal(await p.evaluate(()=>accessoryRequests.get(40003).transaction),'timeout-receipt');
     s.snapshot.status.pending_transactions=0;s.snapshot.status.jobs[40003]={id:'recovery-job',state:'completed'};
     s.snapshot.controllers[0].control_configuration={state:'configured',configured:true,mode:'ha',group:24574,transaction:'other-receipt',assignment_read_back:false};
@@ -2119,8 +2184,8 @@ function fixture() {
   await scenario('removal-publication-cleanup-visible-with-no-uncertain-write',async(p,s)=>{
     s.snapshot.status.pending_transactions=0;s.snapshot.status.publication_pending=1;
     await p.evaluate(snapshot=>{applySnapshot(snapshot);go('home');},clone(s.snapshot));
-    await p.getByText('1 removed device needs Home Assistant cleanup',{exact:true}).waitFor();
-    assert(await p.getByRole('button',{name:'Review cleanup',exact:true}).isVisible());
+    await p.getByText('1 removed device is still being cleaned up in Home Assistant',{exact:true}).waitFor();
+    assert(await p.getByRole('button',{name:'Open Operations',exact:true}).isVisible());
     await p.evaluate(()=>go('settings'));
     assert(await p.getByText('Publication cleanup',{exact:true}).isVisible());
     assert(!s.calls.some(c=>c.body));

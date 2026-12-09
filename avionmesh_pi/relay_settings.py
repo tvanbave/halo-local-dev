@@ -37,6 +37,8 @@ def relay_status(runtime):
     addresses = set(lights) | observations.keys()
     if current:
         addresses.add(current)
+    health = getattr(runtime, 'relay_health', None)
+    skipped = health.skipped() if automatic and health else {}
     candidates, controllers = [], []
     for address in sorted(addresses):
         signal, seen = observations.get(address, (None, None))
@@ -44,12 +46,14 @@ def relay_status(runtime):
         rows = controllers if known['kind'] == 'controller' else candidates
         rows.append(dict(address=address, **known,
                                rssi=signal, seen_at=seen,
-                               latest=automatic and address in transport.latest_candidates))
+                               latest=automatic and address in transport.latest_candidates,
+                               skipped_until=skipped.get(address)))
     return {'configurable': automatic, 'revision': saved['revision'], 'preferred': preferred,
             'current': current, 'scanned_at': transport.scanned_at if automatic else None,
             'fallback': bool(automatic and current and preferred and current != preferred
                              and transport.attempted_preference == preferred),
             'candidates': candidates, 'controllers': controllers,
+            'last_switch': health.last_switch if automatic and health else None,
             'extended_scan': transport.extended_status() if automatic else None}
 
 
