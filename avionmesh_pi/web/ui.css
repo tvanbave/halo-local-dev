@@ -293,6 +293,16 @@ main.view{padding-left:max(26px,env(safe-area-inset-left,0px));padding-right:max
 .scrim,.drawer{position:fixed}
 .busybar{position:fixed;left:200px}
 .tile .st.pending{color:var(--accent-ink)}
+/* A clock occupies the same space during dispatch and confirmation. */
+.power-reading{display:inline-block;position:relative;white-space:nowrap;font-variant-numeric:tabular-nums;padding-inline-end:1.4em}
+.power-reading.single{min-inline-size:calc(3ch + 2.6em)}
+.power-reading .power-clock{position:absolute;inset-inline-end:0;top:50%;transform:translateY(-50%);width:1em;height:1em;color:var(--accent-ink)}
+.power-message{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.power-digit{display:inline-block;text-align:end}
+/* Size the hint for mixed levels even when the first few replies agree. */
+.group-feedback{display:grid}
+.group-feedback::before,.group-feedback>span{grid-area:1/1}
+.group-feedback::before{content:attr(data-reserve);visibility:hidden}
 .empty{color:var(--muted);padding:24px 0}
 .found-row.stale{opacity:.6}
 .inline-new{display:flex;gap:6px;margin-top:6px}

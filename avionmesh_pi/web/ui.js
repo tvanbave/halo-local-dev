@@ -77,7 +77,13 @@ const canDim = d => d.kind === 'light' && d.has_dimming !== false && d.product_t
 /* Summaries count every light with a known state, including a last known reading, as the
    tiles do; the paced status sweep refreshes them. Only lights that missed repeated checks
    are called out. Control confirmation still requires fresh readings (power_fresh). */
-function powerCounts(devices) {
+// A command can cover many tiles. Keep the space for the clock even after
+// the reply arrives so partial confirmations never move the next control.
+function powerReading(label, message, single = false) {
+  const clock = message ? `<svg class="power-clock" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.3"/><path d="M8 4.5V8l2.5 1.5"/></svg><span class="power-message"> · ${esc(message)}</span>` : '';
+  return `<span class="power-reading${single ? ' single' : ''}"${message ? ' title="Waiting for a light report"' : ''}>${label}${clock}</span>`;
+}
+function powerCounts(devices, compact = false) {
   if (!devices.length) return 'No lights';
   const reported = devices.filter(known);
   const silent = devices.filter(d => !known(d) && d.power_read_status === 'no_reply').length;
@@ -87,8 +93,11 @@ function powerCounts(devices) {
     return [S.status?.mesh_ready === false ? 'Light status unavailable' : 'Checking lights…', notResponding].filter(Boolean).join(' · ');
   }
   const on = reported.filter(isOn).length;
-  return [on + ' on', (reported.length - on) + ' off', notResponding,
-    devices.some(d => d.confirming) ? 'confirming' : ''].filter(Boolean).join(' · ');
+  const message = devices.some(d => d.confirming) ? 'confirming' : '';
+  const digits = String(devices.length).length;
+  const number = n => compact && digits > 1 ? `<span class="power-digit" style="min-inline-size:${digits}ch">${n}</span>` : n;
+  const totals = number(on) + ' on · ' + number(reported.length - on) + ' off';
+  return (compact ? [powerReading(totals, message), notResponding] : [totals, notResponding, message]).filter(Boolean).join(' · ');
 }
 const roomOf = d => d.room || '';
 const rooms = () => [...new Set(S.devices.map(roomOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
@@ -195,10 +204,13 @@ function meshSectionHtml(d) {
     <div class="row"><button class="btn sm" onclick="go('settings')">Bluetooth relay settings</button></div></div>`;
 }
 function stateText(d) {
-  if (S.pending[d.avion_id]) return 'Sent · waiting for reply';
-  if (d.confirming) return (isOn(d) ? (canDim(d) ? pct(d.brightness) + '%' : 'On') : 'Off') + ' · confirming';
+  if (S.pending[d.avion_id]) return powerReading('Sent', 'waiting for reply', true);
+  const level = isOn(d) ? (canDim(d) ? pct(d.brightness) + '%' : 'On') : 'Off';
+  if (d.confirming) return powerReading(level, 'confirming', true);
   if (!known(d) && d.power_read_status === 'retry_pending') return 'Waiting for next check…';
-  return !known(d) ? (gettingStatus(d) ? 'Getting status…' : d.power_read_status === 'no_reply' ? 'Not responding' : 'State unknown') : (d.power_last_known ? 'Last known: ' : '') + (isOn(d) ? (canDim(d) ? pct(d.brightness) + '%' : 'On') : 'Off') + ageText(d.avion_id);
+  if (!known(d)) return gettingStatus(d) ? 'Getting status…' : d.power_read_status === 'no_reply' ? 'Not responding' : 'State unknown';
+  const age = ageText(d.avion_id);
+  return d.power_last_known || age ? (d.power_last_known ? 'Last known: ' : '') + level + age : powerReading(level, '', true);
 }
 function kelvinColor(k) {
   const stops = [[2700,[255,174,82]],[3000,[255,198,128]],[3500,[255,221,176]],[4000,[255,240,220]],[5000,[238,242,255]]];
@@ -701,7 +713,7 @@ function viewHome() {
   const roomDevices = [...ls, ...cs], assignedRooms = [...new Set(roomDevices.map(roomOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const unroomedLights = ls.filter(d => !roomOf(d));
   return `<div class="mobile-health">${healthLine()}</div>
-  <div class="view-head"><div><h2>Home</h2><div class="sub">${powerCounts(ls)} · ${cs.length} controller${cs.length === 1 ? '' : 's'} · ${rs.length} room${rs.length === 1 ? '' : 's'}</div></div>
+  <div class="view-head"><div><h2>Home</h2><div class="sub">${powerCounts(ls, true)} · ${cs.length} controller${cs.length === 1 ? '' : 's'} · ${rs.length} room${rs.length === 1 ? '' : 's'}</div></div>
     <div class="actions">${feat('read_states') ? (stateSweep ? `<button class="btn" onclick="stopStateSweep()" ${stateSweep.stopped ? 'disabled' : ''}>${stateSweep.stopped ? 'Stopping read…' : 'Stop reading'}</button>` : '<button class="btn" onclick="readStates()">Read light states</button>') : ''}${feat('pair_lights') ? `<button class="btn primary" onclick="go('add')">${I.plus}Add devices</button>` : ''}</div></div>
   ${S.status?.bluetooth_starting && !S.status.bluetooth_startup_retrying ? `<div class="callout info" role="status">${I.info}<div>Connecting to the lights over Bluetooth…</div></div>` : ''}
   ${waiting ? `<div class="callout info" role="status">${I.info}<div><b>Getting status for ${waiting} light${waiting === 1 ? '' : 's'}…</b><p>Each light updates when it reports its state.</p></div></div>` : ''}
@@ -720,7 +732,7 @@ function viewHome() {
 }
 function roomCard(room, ls, cs = []) {
   const on = ls.filter(isOn), title = room || (rooms().length || cs.length ? NO_ROOM : 'All lights');
-  const counts = [ls.length ? powerCounts(ls) : '', cs.length ? `${cs.length} controller${cs.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
+  const counts = [ls.length ? powerCounts(ls, true) : '', cs.length ? `${cs.length} controller${cs.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
   const avg = on.length ? Math.round(on.reduce((s, d) => s + pct(d.brightness), 0) / on.length) : 0;
   const rid = 'room-' + btoa(unescape(encodeURIComponent(title))).replace(/[^a-z0-9]/gi, '');
   const canControl = feat('control') && room && ls.length, group = room && roomGroup(room);
@@ -736,7 +748,7 @@ function roomCard(room, ls, cs = []) {
 }
 function homeGroupCard(g) {
   const ms = members(g.group_id);
-  const state = ms.length ? powerCounts(ms) : 'No lights added';
+  const state = ms.length ? powerCounts(ms, true) : 'No lights added';
   return `<div class="group-overview"><button class="group-open" onclick="openDrawer('group',${g.group_id})">${I.layers}<span><b>${esc(g.name)}</b><span class="small muted">${state}</span></span></button>
     ${ms.length && feat('control') ? groupPowerSwitch(g.group_id, g.name + ' group power') : ''}</div>`;
 }
@@ -1406,7 +1418,14 @@ function dimmerControlDetails(d, v) {
   const imported = v.imported_ha_control === true;
   const differentTarget = imported && current.configured && v.observed_target && v.observed_target.target !== current.group;
   const removedName = current.group ? (current.direct_light ? `the light #${current.group}` : `group #${current.group}`) : 'its destination';
-  const status = current.state === 'needs_review' && current.reason === 'destination_removed'
+  const verifyDirect = current.state === 'needs_review' && current.reason === 'missing_direct_address';
+  const status = verifyDirect
+    ? `<p><strong>Verify direct control of ${esc(destName(current.group))}</strong></p>
+       <p>${!S.status.mesh_ready ? 'Wait for Bluetooth to connect.' : S.status.pending_transactions
+          ? 'Finish the pending operation first.' : 'Tap On or Off once on the wall dimmer. The light will switch normally.'}
+       The bridge will save a matching press without reprogramming the dimmer.</p>
+       ${v.observed_target && v.observed_target.target !== current.group ? '<p>The last press went to a different target. The saved assignment is unchanged.</p>' : ''}`
+    : current.state === 'needs_review' && current.reason === 'destination_removed'
     ? `<p><strong>${current.direct_light ? 'The light' : 'The group'} this dimmer controlled was removed</strong></p><p>It still sends to ${esc(removedName)}, so tapping it now does nothing. Choose a new group or light below.</p>`
     : current.state === 'needs_review' && current.reason !== 'pending' && !current.transaction ? '<p>The last control change needs review. Check the current target before changing it again.</p>'
     : current.state === 'needs_review' ? `<p>A control change is waiting for a test tap. Open the saved operation and follow its instructions.</p>${opsFinishButton(current.transaction)}`
@@ -1421,14 +1440,14 @@ function dimmerControlDetails(d, v) {
     !v.actions?.configure_control?.enabled) ? `<div class="row">${d.product_type === 91 ? `<button class="btn" onclick="openAccessoryNativeSetup(${id})" ${accessoryAllowed(id,'setup_native') ? '' : 'disabled'}>Set up direct control</button>` : ''}
       <button class="btn" onclick="${d.product_type === 81 ? 'openAnyplaceSetup' : 'openAccessorySetup'}(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up Home Assistant control</button></div>` : '';
   return `<div class="sec"><h4>${d.product_type === 81 ? 'Anyplace dimmer' : 'Accessory Dimmer'} control</h4>${d.product_type === 91 ? `<div data-accessory-progress-host="${id}">${setupPrompt}</div>` : ''}${status}
-    ${imported && current.configured && !differentTarget ? '' : `<button class="btn primary" onclick="openDimmerControl(${id})" ${accessoryAllowed(id,'configure_control') ? '' : 'disabled'}>${imported ? 'Switch to Home Assistant only' : current.configured ? 'Change control mode or group' : dimmerNeverConfigured(id) || current.reason === 'destination_removed' ? 'Choose what it controls' : 'Choose control from observed input'}</button>`}
+    ${imported && current.configured && !differentTarget ? '' : `<button class="btn primary" onclick="openDimmerControl(${id})" ${accessoryAllowed(id,'configure_control') ? '' : 'disabled'}>${imported ? 'Switch to Home Assistant only' : verifyDirect ? 'Change assignment instead' : current.configured ? 'Change control mode or group' : dimmerNeverConfigured(id) || current.reason === 'destination_removed' ? 'Choose what it controls' : 'Choose control from observed input'}</button>`}
     ${fresh && otherSetup ? (v.actions?.configure_control?.enabled
       ? `<details class="sec"><summary>Other setup options</summary>${otherSetup}</details>`
       : otherSetup) : ''}
     ${v.actions?.configure_control?.enabled !== true ? `<p class="hint">${esc(ACCESSORY_REASONS[v.actions?.configure_control?.reason] || 'Control editing is not available for this controller yet.')}</p>` : ''}
     ${phase ? `<p role="status">${esc(phase)}</p>` : ''}
     ${request && !(request.pending && setupPrompt) ? `<p role="status">${esc(request.message)}</p>${setupFollowUp(request, current.state === 'needs_review')}` : ''}
-    <p class="hint">${imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : d.product_type === 91 ? 'After a change, the bridge finishes when the dimmer confirms it, or when you tap On once if it doesn’t. Then test On, Off and dimming. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
+    <p class="hint">${verifyDirect ? 'No setup or save button is needed to verify the light.' : imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : d.product_type === 91 ? 'After a change, the bridge finishes when the dimmer confirms it, or when you tap On once if it doesn’t. Then test On, Off and dimming. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
 }
 
 function accessoryDetails(d, v) {
@@ -1688,18 +1707,22 @@ function groupDrawer(g) {
   const reported = ms.filter(d => d.brightness_fresh && Number.isInteger(d.brightness) && d.brightness >= 0 && d.brightness <= 255);
   // Match the bridge's group brightness: highest observed member, including OFF.
   const brightness = reported.length ? pct(Math.max(...reported.map(d => d.brightness))) : null;
-  const brightnessNote = !reported.length ? 'Waiting for light readings.' : [
-    reported.length < ms.length ? `Based on readings from ${reported.length} of ${ms.length} lights.` : '',
-    new Set(reported.map(d => d.brightness)).size > 1 ? 'Lights report different levels; the slider shows the highest.' : ''
-  ].filter(Boolean).join(' ');
+  const mixedNote = 'Lights report different levels; the slider shows the highest.';
+  const mixed = new Set(reported.map(d => d.brightness)).size > 1;
+  const dimmable = ms.every(canDim);
+  const groupNote = 'One command goes to the whole group.';
+  const brightnessNote = !dimmable ? groupNote
+    : !reported.length ? 'Waiting for light readings.'
+    : reported.length < ms.length ? (mixed ? `Highest level from ${reported.length} of ${ms.length} lights reporting.` : `Based on readings from ${reported.length} of ${ms.length} lights.`)
+    : mixed ? mixedNote : groupNote;
   const color = ct && ms.every(d => d.color_temp_fresh && d.color_temp === ms[0].color_temp) ? ms[0].color_temp : null;
   return `<div class="drawer-head"><span style="width:22px;color:var(--muted)">${I.layers}</span><div class="t"><h3>${esc(g.name)}</h3><div class="small muted">${ms.length} light${ms.length === 1 ? '' : 's'} · group <span class="mono">#${g.group_id}</span></div></div><button class="icon-btn" aria-label="Close" onclick="closeDrawer()">${I.close}</button></div>
   <div class="drawer-body">
-    ${ms.length && feat('control') && !g.protected ? `<div class="sec"><div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">${groupPowerSwitch(g.group_id, 'Power')}<b>${powerCounts(ms)}</b></div>
-      ${ms.every(canDim) ? `<div class="slider-lab"><label for="gBri">Brightness</label><span id="gBriV" class="mono">${brightness === null ? '–' : brightness + '%'}</span></div>
-      <input id="gBri" type="range" min="0" max="100" value="${brightness ?? 0}" oninput="$('#gBriV').textContent=this.value+'%'" onchange="setBrightness(${g.group_id},this.value)">
-      ${brightnessNote ? `<p class="hint">${brightnessNote}</p>` : ''}` : ''}
-      ${ct ? kelvinControls(g.group_id, color) : ''}<p class="hint">One command goes to the whole group.</p></div>` : ''}
+    ${ms.length && feat('control') && !g.protected ? `<div class="sec"><div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">${groupPowerSwitch(g.group_id, 'Power')}<b>${powerCounts(ms, true)}</b></div>
+      ${dimmable ? `<div class="slider-lab"><label for="gBri">Brightness</label><span id="gBriV" class="mono">${brightness === null ? '–' : brightness + '%'}</span></div>
+      <input id="gBri" type="range" min="0" max="100" value="${brightness ?? 0}" oninput="$('#gBriV').textContent=this.value+'%'" onchange="setBrightness(${g.group_id},this.value)">` : ''}
+      ${ct ? kelvinControls(g.group_id, color) : ''}
+      <p class="hint group-feedback" data-reserve="${esc(dimmable ? mixedNote : groupNote)}"><span>${brightnessNote}</span></p></div>` : ''}
     ${haSharingHtml('group', g)}
     <div class="sec"><h4>Lights in this group</h4>${ms.length ? Object.entries(byRoom).map(([r, ds]) => `<div class="small muted" style="margin:8px 0 2px;font-weight:600">${esc(r)}</div>
       <div class="checklist">${ds.map(d => `<label style="cursor:pointer" onclick="openDrawer('device',${d.avion_id})">${glow(d, false)}${esc(d.name)}<span class="mono muted small" style="margin-left:auto">#${d.avion_id}</span></label>`).join('')}</div>`).join('') : '<p class="hint" style="margin:0">This group has no lights.</p>'}

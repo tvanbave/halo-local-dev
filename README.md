@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Development build 0.5.0.dev105" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev105-orange">
+  <img alt="Development build 0.5.0.dev106" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev106-orange">
   <img alt="Runs on Raspberry Pi" src="https://img.shields.io/badge/runs%20on-Raspberry%20Pi-c51a4a">
   <img alt="Local control, no cloud login for daily use" src="https://img.shields.io/badge/control-local%2C%20no%20cloud%20login-2c68a8">
   <img alt="Licence LGPL-3.0-only" src="https://img.shields.io/badge/licence-LGPL--3.0--only-blue">
@@ -33,7 +33,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Development build: 0.5.0.dev105.** This build is for experienced testers, not
+> **Development build: 0.5.0.dev106.** This build is for experienced testers, not
 > a one-click replacement for the app. Full hardware parity and unattended recovery
 > are still being tested; read [Hardware status](#hardware-status) before you rely on it.
 > HALO Local is not an official Cooper Lighting or Avi-on product, and it is not
@@ -279,7 +279,11 @@ Choose how each keypad button or Accessory Dimmer controls the lights.
 
 - **Direct group.** The control switches a HALO lighting group itself, over
   Bluetooth. This works even when Home Assistant is offline. Accessory Dimmers
-  also support experimental direct control of a single light.
+  also support experimental direct control of a single light. If an older setup
+  asks you to verify a light, tap On or Off once on the wall dimmer while the
+  bridge is connected. The light will respond normally. The bridge saves the
+  evidence only if the command directly addresses the expected light. It leaves
+  the dimmer programming unchanged.
 - **Home Assistant.** The control is pointed at a placeholder target that no light
   listens to. The bridge sees each press and publishes it to Home Assistant as an
   event. A press switches nothing by itself: your automation decides what happens,

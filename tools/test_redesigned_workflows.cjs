@@ -1916,6 +1916,24 @@ function fixture() {
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).waitFor();
   };
+  for(const mobile of [false,true]) await scenario('legacy-direct-confirmation-'+(mobile?'mobile':'desktop'),async(p,s)=>{
+    await configuredDimmer(p,s,91,'native');
+    const view=s.snapshot.controllers[0], light=s.snapshot.inventory.devices.find(d=>d.device_id===40001);
+    view.control_configuration={state:'needs_review',configured:false,mode:'native',direct_light:true,
+      group:40001,reason:'missing_direct_address',transaction:null,assignment_read_back:false};
+    view.observed_target=null;
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByText('Verify direct control of '+light.name,{exact:true}).waitFor();
+    await p.getByText(/Tap On or Off once on the wall dimmer/).waitFor();
+    if(mobile)assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    view.observed_target={target:40001,baseline:{target:40001,observed_ms:200,target_generation:1},valid_for_ms:15000};
+    view.control_configuration={state:'configured',configured:true,mode:'native',direct_light:true,
+      group:40001,transaction:'legacy-accepted',assignment_read_back:false};
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByText('Direct light control: '+light.name,{exact:true}).waitFor();
+    assert(!await p.getByText(/Verify direct control/).count());
+    assert(!s.calls.some(c=>c.path.startsWith('/api/dimmer/')||c.path.startsWith('/api/controller/setup')));
+  },mobile);
   await scenario('configured-accessory-native-group-change-preserves-dropdown',async(p,s)=>{
     await configuredDimmer(p,s,91,'native');
     Object.assign(s.snapshot.status,{mqtt_enabled:false,mqtt_ready:false});
@@ -2257,6 +2275,70 @@ function fixture() {
     if(mobile)assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   },mobile);
   // A group command shows members at the commanded level until each one reports.
+  for (const mobile of [false,true]) await scenario('stable-light-confirmation-'+(mobile?'mobile':'desktop'),async(p,s)=>{
+    // Include a two-digit count and enough tiles to expose a change in any row.
+    const lights=Array.from({length:10},(_,i)=>({device_id:40100+i,product_id:93,name:'Room light '+(i+1)}));
+    const ids=lights.map(d=>d.device_id);
+    s.snapshot.inventory.devices=[...lights,s.snapshot.inventory.devices[2]];
+    s.snapshot.inventory.groups[0].members=ids;
+    s.snapshot.device_rooms=Object.fromEntries([...ids,40003].map(id=>[id,'Basement Theatre']));
+    const reading=(on,at)=>({state:{value:on?'ON':'OFF',fresh:true,observed_ms:at,age_ms:0},
+      brightness:{value:on?255:0,fresh:true,observed_ms:at,age_ms:0}});
+    const all=(on,at)=>Object.fromEntries(ids.map(id=>[id,reading(on,at)]));
+    const sample=(pending=false)=>p.evaluate(({snapshot,pending})=>{
+      applySnapshot(snapshot);
+      if(pending)S.pending[40100]=true;else delete S.pending[40100];
+      render();
+      return Array.from(document.querySelectorAll('.view-head,.group-overview,.room-head,.room-head .rc,.room,.room .tile,#homeControllers,tbody tr,tbody td,.group-power,.drawer .sec,.drawer .slider-lab,.drawer .checklist'),el=>{
+        const {x,y,width,height}=el.getBoundingClientRect();
+        return [x,y,width,height].map(v=>Math.round(v*10)/10);
+      });
+    },{snapshot:clone(s.snapshot),pending});
+    for(const width of (mobile?[320,375,390,430]:[830,1024,1280])){
+      await p.setViewportSize({width,height:860});
+      for(const surface of ['home','groups','group details']){
+        s.snapshot.device_states=all(false,100);
+        s.snapshot.recent_commands={};
+        await p.evaluate(page=>go(page),surface==='home'?'home':'groups');
+        await sample();
+        if(surface==='group details') await p.evaluate(()=>openDrawer('group',300));
+        const start=await sample();
+        if(surface==='home')assert(start.length>=16);
+        else if(surface==='groups')assert(await p.locator('tbody .group-power').count());
+        else assert(await p.locator('.drawer #gBri').count());
+        const unchanged=async(label,pending=false)=>{
+          const result=await sample(pending), i=result.findIndex((row,i)=>String(row)!==String(start[i]));
+          assert.deepEqual(result,start,surface+' '+width+'px '+label+' at '+i+' '+start[i]+' -> '+result[i]);
+        };
+        await unchanged('one request',true);
+        s.snapshot.recent_commands={'300':{brightness:255,sent_ms:200,age_ms:10,source:'mqtt',members:ids}};
+        await unchanged('group on');
+        if(surface==='home'){
+          assert.equal(await p.locator('.room .tile .power-clock:visible').count(),10);
+          assert.equal(await p.locator('.group-overview .power-clock:visible').count(),1);
+        }
+        if(surface==='group details')assert.equal(await p.locator('.drawer .power-clock:visible').count(),1);
+        s.snapshot.device_states[40100]=reading(true,300);
+        await unchanged('one confirmed');
+        if(surface==='home')assert.equal(await p.locator('.room .tile .power-clock:visible').count(),9);
+        s.snapshot.device_states=all(true,350);
+        await unchanged('all confirmed');
+        s.snapshot.recent_commands={'40100':{brightness:0,sent_ms:400,age_ms:10,source:'native'}};
+        await unchanged('individual off');
+        s.snapshot.recent_commands={'300':{brightness:0,sent_ms:500,age_ms:10,source:'native',members:ids}};
+        await unchanged('group off');
+        s.snapshot.device_states=all(false,600);
+        await unchanged('off confirmed');
+        assert.equal(await p.locator('.power-clock').count(),0);
+        assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        if(surface==='group details') await p.evaluate(()=>closeDrawer());
+      }
+      await p.evaluate(()=>go('devices'));
+      const table=await sample();
+      s.snapshot.recent_commands={'40100':{brightness:255,sent_ms:700,age_ms:10,source:'native'}};
+      assert.deepEqual(await sample(),table,'Devices table shifted at '+width);
+    }
+  },mobile);
   await scenario('group-command-confirming-until-reports',async(p,s)=>{
     const reading=(on,at)=>({state:{value:on?'ON':'OFF',fresh:true,observed_ms:at,age_ms:0},brightness:{value:on?255:0,fresh:true,observed_ms:at,age_ms:0}});
     s.snapshot.inventory.groups[0].members=[40001,40002];

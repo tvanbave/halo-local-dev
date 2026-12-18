@@ -133,6 +133,19 @@ class DirectLightSetupTests(unittest.IsolatedAsyncioTestCase):
         removed = dimmer_control_status(40001, 91, journals, groups, lights=set())
         self.assertEqual((removed['state'], removed['reason'], removed['group']), ('needs_review', 'destination_removed', 40002))
 
+    async def test_original_direct_setup_can_be_confirmed_by_a_later_wall_press(self):
+        await self.setup.setup_native(40001, 40002)
+        old = omit_old_destination(self.store)
+        self.runtime.session()
+        self.transport.frames.clear()
+        self.transport.emit(bytes.fromhex('000a9c420100ff000000'))
+        journals = self.store.journals()
+        self.assertEqual(journals[-1]['detail']['previous_observation'], old['detail']['observed'])
+        status = accessory_native_status(40001, journals, self.store.inventory()['groups'], [], None,
+                                         lights={40002})
+        self.assertEqual((status['state'], status['target']), ('configured',40002))
+        self.assertEqual(self.transport.frames, [])
+
     async def test_setup_rejects_legacy_group_form_and_recovers_only_with_direct_tap(self):
         # Restore the unadapted synthetic transport. It puts the light in the group field.
         del self.transport.emit
@@ -288,6 +301,108 @@ class DirectLightChangeTests(unittest.IsolatedAsyncioTestCase):
             await task
         status = self.status()
         self.assertEqual((status['state'], status['reason']), ('needs_review', 'pending'))
+
+
+def omit_old_destination(store):
+    receipt = store.journals()[-1]
+    del receipt['detail']['observed']['destination']
+    store.db.execute('UPDATE journals SET detail=? WHERE id=?',
+                     (json.dumps(receipt['detail']), receipt['id']))
+    return receipt
+
+
+class LegacyDirectTapTests(unittest.IsolatedAsyncioTestCase):
+    """The running bridge hears the wall control. No programming action is started."""
+    asyncTearDown = test_dimmer_control.DimmerControlTests.asyncTearDown
+    submit = test_dimmer_control.DimmerControlTests.submit
+    transition = test_dimmer_control.DimmerControlTests.transition
+    options = test_dimmer_control.DimmerControlTests.options
+    status = DirectLightChangeTests.status
+
+    async def asyncSetUp(self):
+        await test_dimmer_control.DimmerControlTests.asyncSetUp(self)
+        like_hardware(self.transport)
+        await self.transition('native', 40003)
+        self.old = omit_old_destination(self.store)
+        self.runtime.session()
+        self.transport.frames.clear()
+
+    def tap(self, dest=40003, level=255, source=40001, group=0, age=0, sequence=None):
+        payload = b'\0\x0a' + group.to_bytes(2, 'big') + b'\0' + bytes([level]) + bytes(4)
+        frame = encrypt_mcp(dest.to_bytes(2, 'little') + b'\x73' + payload, KEY,
+                            sequence if sequence is not None else self.transport.sequence, source)
+        self.runtime.observe(frame, self.runtime.clock()-age)
+        self.transport.sequence += 1
+
+    async def test_matching_press_records_real_destination_once_and_survives_reopen(self):
+        self.assertEqual(self.status()['reason'], 'missing_direct_address')
+        self.assertFalse(self.status()['configured'])
+        self.runtime.mqtt_ready = False
+        sequence = self.store.get('sequence')
+        self.tap(level=0)
+        record = self.store.journals()[-1]
+        self.assertEqual(record['id'], self.old['id'])
+        self.assertEqual(record['detail']['previous_observation'], self.old['detail']['observed'])
+        self.assertEqual(record['detail']['observed']['destination'], 40003)
+        self.assertEqual(record['detail']['observed']['payload'], '000a0000000000000000')
+        self.tap()
+        self.assertEqual(self.store.journals()[-1], record)
+        self.assertEqual(self.transport.frames, [])
+        self.assertEqual(self.store.get('sequence'), sequence)
+        self.store.close()
+        self.store = test_dimmer_control.Store(self.temp.name, KEY)
+        status = self.status()
+        self.assertEqual((status['state'], status['group'], status['direct_light']), ('configured',40003,True))
+        self.assertFalse(status['assignment_read_back'])
+
+    async def test_mismatched_stale_and_duplicate_taps_never_confirm(self):
+        self.tap(age=1001)
+        self.tap(sequence=self.old['detail']['observed']['sequence'])
+        self.tap(dest=40002)
+        self.tap(source=40002)
+        self.tap(group=40003)
+        self.tap(dest=0, group=40003)
+        self.tap(sequence=self.transport.sequence-1)
+        self.assertEqual(self.store.journals()[-1], self.old)
+        self.assertFalse(self.status()['configured'])
+        self.tap()
+        self.assertTrue(self.status()['configured'])
+        self.assertEqual(self.transport.frames, [])
+
+    async def test_no_upgrade_of_conflicts_changed_identity_or_attempts(self):
+        for patch in ({'observed': dict(self.old['detail']['observed'], destination=40002)},
+                      {'observed': dict(self.old['detail']['observed'], destination=None)},
+                      {'observed': dict(self.old['detail']['observed'], payload='000a9c4300ff00000000')},
+                      {'claim':'wrong'}, {'assignment_attempted':False}, {'setter_flag':1},
+                      {'destination_members':[{'device_id':40003, 'product_id':134}]}):
+            with self.subTest(patch=patch):
+                detail = self.old['detail'] | patch
+                self.store.db.execute('UPDATE journals SET detail=? WHERE id=?',
+                                      (json.dumps(detail), self.old['id']))
+                self.tap()
+                self.assertEqual(self.store.journals()[-1]['detail'], detail)
+        self.store.db.execute("UPDATE journals SET detail=?,status='uncertain' WHERE id=?",
+                              (json.dumps(self.old['detail']), self.old['id']))
+        self.tap()
+        self.assertEqual(self.store.journals()[-1], self.old | {'status':'uncertain'})
+        self.assertEqual(self.transport.frames, [])
+
+    async def test_maintenance_pending_retired_and_superseded_are_untouched(self):
+        self.runtime.maintenance = True
+        self.tap()
+        self.runtime.maintenance = False
+        self.store.set('retired_addresses', [40003])
+        self.tap()
+        self.store.set('retired_addresses', [])
+        async with self.runtime.operation:
+            self.tap()
+        identifier = self.store.begin('dimmer_edit', 40001, {})
+        self.tap()
+        self.store.transition(identifier,'prepared','attempted')
+        self.store.transition(identifier,'attempted','verified')
+        self.tap()
+        self.assertEqual(self.store.journals()[-2], self.old)
+        self.assertEqual(self.transport.frames, [])
 
 
 if __name__ == '__main__':

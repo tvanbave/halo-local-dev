@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from .bridge import Bridge, CONTROLLERS, LIGHTS, COLOR_LIGHTS, load_devices
 from .controllers import binding_status, named_inputs
 from .diagnostics import Diagnostics
+from .dimmer_control import confirm_legacy_direct_tap
 from .relay_identity import RelayIdentity
 from .relay_health import RelayHealth
 from .mesh_reports import MeshReports
@@ -543,6 +544,12 @@ class Runtime:
             # A repeated envelope cannot refresh or replace a newer observation.
             return
         if event and not duplicate_reply:
+            if device.product_id == 91 and 'brightness' in event and 32896 <= packet.mcp_address <= 65407:
+                try:
+                    confirm_legacy_direct_tap(self, packet, event, received_ms)
+                except Exception:
+                    # Optional evidence updates must never interrupt light refresh or HA events.
+                    self.core.counts['dimmer_confirmation_failed'] += 1
             self._refresh_native_command(packet, event, received_ms)
         light_observed = False
         if not duplicate_reply and device and device.product_id in LIGHTS:

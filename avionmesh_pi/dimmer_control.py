@@ -324,6 +324,27 @@ def owned_dimmer_targets(target, product_id, journals, groups, *, retired_claims
     return result
 
 
+def _missing_direct_address(detail, kind, target):
+    """An old, complete direct-light tap whose original MCP address was never saved."""
+    seen = detail.get('observed')
+    if (not isinstance(seen, dict) or 'destination' in seen or 'acknowledged' in detail
+            or 'previous_observation' in detail or detail.get('mode') != 'native'
+            or detail.get('product_id') != 91 or type(detail.get('setter_flag')) is not int
+            or detail['setter_flag'] != 0 or not is_light_destination(detail.get('reservation'))
+            or not (kind == 'accessory_native_setup' or kind == 'dimmer_edit'
+                    and detail.get('control_schema') == SCHEMA and detail.get('target') == target)
+            or detail.get('dispatch_not_started') or not _forward(seen.get('sequence'), None)):
+        return False
+    try:
+        payload = bytes.fromhex(seen.get('payload', ''))
+    except (TypeError, ValueError):
+        return False
+    # Decode with no device address. A nonzero target here is the old, incorrect
+    # group form, not a direct command. Never reconstruct the missing address.
+    event = decode_controller(Packet(seen['sequence'], target, 0, 0x73, payload), 91)
+    return bool(event and 'brightness' in event and event.get('target') == 0)
+
+
 def dimmer_control_status(target, product_id, journals, groups, *, retired_claims=(),
                           retired_addresses=(), target_sources=None, bindings=None, cloud_source=None,
                           lights=None):
@@ -332,7 +353,8 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
     ``lights`` holds the current unretired light addresses; without it a direct
     light destination is never presented as configured. ``reason`` explains
     needs_review: ``pending`` (a change waits for its test tap), ``destination_removed``
-    (the accepted group or light no longer exists) or ``unverified``.
+    (the accepted group or light no longer exists), ``missing_direct_address``
+    (an older direct tap needs fresh evidence) or ``unverified``.
     """
     result = {'state': 'not_configured', 'configured': False, 'mode': None, 'group': None,
               'transaction': None, 'assignment_read_back': False}
@@ -355,8 +377,10 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
     reservation = d.get('reservation', {})
     group = reservation.get('group_id')
     direct = is_light_destination(reservation)
-    if (type(group) is not int or not (256 <= group <= 24575 or direct and product_id == 91)
-            or not confirmed_dimmer_assignment(d, target, product_id, group)):
+    if type(group) is not int or not (256 <= group <= 24575 or direct and product_id == 91):
+        return result
+    missing_address = direct and _missing_direct_address(d, kind, target)
+    if not missing_address and not confirmed_dimmer_assignment(d, target, product_id, group):
         return result
     if kind == 'dimmer_edit' and d.get('control_schema') == SCHEMA:
         mode = d.get('mode')
@@ -390,6 +414,9 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
         if group not in (lights or ()):
             result.update(reason='destination_removed', group=group, mode=mode, direct_light=True)
             return result
+        if missing_address:
+            result.update(reason='missing_direct_address', group=group, mode=mode, direct_light=True)
+            return result
     else:
         matches = [g for g in groups if g.get('group_id') == group]
         if reservation.get('protected') is not False or len(matches) > 1 or matches and matches[0].get('protected') is not False:
@@ -402,6 +429,61 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
         result['direct_light'] = True
     result.pop('reason', None)
     return result
+
+
+def confirm_legacy_direct_tap(runtime, packet, event, when):
+    """Keep the original tap and attach a new, authenticated one. No radio I/O.
+
+    Called synchronously after the runtime's freshness, duplicate and sequence
+    checks. Never change an operation's status or edit an unfinished operation.
+    """
+    store, target, light = runtime.store, packet.crypto_source, packet.mcp_address
+    if (runtime.controller_actions_busy or getattr(runtime, 'maintenance', False)
+            or getattr(runtime, 'preview_only', False) or not runtime.capabilities.get('inventory_complete')
+            or not matches_native_destination(packet, event, light)
+            or runtime.native_sequences.get(target) != packet.sequence or store.db.in_transaction):
+        return
+    # Avoid loading the entire setup history on every subsequent brightness step.
+    row = store.db.execute(
+        "SELECT id,kind,status,detail FROM journals WHERE target=? AND kind IN (?,?,?,?) "
+        "AND status!='cancelled' ORDER BY rowid DESC LIMIT 1", (target, *KINDS)).fetchone()
+    if not row or row[2] != 'verified':
+        return
+    identifier, kind, _, raw = row
+    detail = json.loads(raw)
+    if (not _missing_direct_address(detail, kind, target)
+            or detail['reservation']['group_id'] != light
+            or not _forward(packet.sequence, detail['observed']['sequence'])):
+        return
+    inventory, journals = store.inventory(), store.journals()
+    retired = store.get('retired_addresses', [])
+    if (any(j['status'] in ('prepared', 'attempted', 'uncertain') for j in journals)
+            or str(target) in store.get('cloud_device_sources', {})
+            or [d['product_id'] for d in inventory['devices'] if d['device_id'] == target] != [91]
+            or light in retired or light not in runtime.core.devices
+            or runtime.core.devices[light].product_id not in LIGHTS):
+        return
+    members = 'members' if kind == 'accessory_native_setup' else 'destination_members'
+    if (detail.get(members) != [{'device_id': light, 'product_id': runtime.core.devices[light].product_id}]
+            or [d['product_id'] for d in inventory['devices'] if d['device_id'] == light]
+            != [runtime.core.devices[light].product_id]):
+        return
+    def status():
+        return dimmer_control_status(target, 91, journals, inventory['groups'], lights={light},
+            retired_addresses=retired, retired_claims=store.get('retired_claims', []))
+
+    if status().get('reason') != 'missing_direct_address':
+        return
+    detail['previous_observation'] = detail['observed']
+    detail['observed'] = {'destination': light, 'payload': packet.payload.hex(),
+                          'sequence': packet.sequence, 'received_ms': when}
+    next(j for j in journals if j['id'] == identifier)['detail'] = detail
+    # Apply the very same rules used on a cold start before saving anything.
+    if status().get('transaction') != identifier:
+        return
+    store.db.execute("UPDATE journals SET detail=? WHERE id=? AND target=? AND kind=? "
+                     "AND status='verified' AND detail=?",
+                     (json.dumps(detail), identifier, target, kind, raw))
 
 
 class ManagedDimmerConfiguration:
