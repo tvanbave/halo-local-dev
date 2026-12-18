@@ -42,6 +42,33 @@ class StoreCase(unittest.TestCase):
 
 
 class RelayHealthTests(StoreCase):
+    def test_bounded_connection_history_and_live_uptime(self):
+        h = self.health
+        h.stop(failed=True)
+        self.assertEqual(h.status()['history'], [])
+        self.assertIsNone(h.status()['connected_ms'])
+        for _ in range(13):
+            h.start(TALL)
+            h.heard()
+            self.clock.advance(1000)
+            h.stop()
+        h.start(LIVING)
+        self.clock.advance(2100)
+        h.mark_silent()
+        h.stop()
+        h.start(BASEMENT)
+        self.clock.advance(800)
+        s = h.status()
+        self.assertEqual((s['uptime_ms'], s['connected_ms']), (15900, 800))
+        self.assertEqual((s['connections'], s['failures'], s['silent_switches']), (15, 1, 1))
+        self.assertEqual(len(s['history']), 12)
+        self.assertEqual(s['history'][0], dict(address=LIVING, ended_at=int(self.clock.wall - .8),
+            duration_ms=2100, reason='silent', frames=0, writes=0))
+        self.assertEqual(s['history'][1]['frames'], 1)
+        s['history'][1]['frames'] = 20
+        self.assertEqual(h.status()['history'][1]['frames'], 1)
+        self.assertEqual(RelayHealth(self.store, self.clock).status()['history'], [])
+
     def test_silent_needs_enough_unanswered_writes_and_time(self):
         self.health.start(TALL)
         for _ in range(SILENT_MIN_SENDS - 1):

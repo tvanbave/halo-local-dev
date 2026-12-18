@@ -8,6 +8,7 @@ import json
 import unittest
 
 import test_dimmer_control as base
+from test_dimmer_acknowledgement import acknowledging
 from avionmesh_pi.dimmer_control import FRESH_OBSERVATION_REQUIRED, UNASSIGNED_REVIEW_MS
 from avionmesh_pi.errors import OperationNotStarted
 from avionmesh_pi.lifecycle import reload_inventory
@@ -37,6 +38,8 @@ class UnassignedDimmerReviewTests(unittest.IsolatedAsyncioTestCase):
         self.editor = base.DimmerEditor(self.runtime)
     asyncTearDown = base.DimmerControlTests.asyncTearDown
     submit = base.DimmerControlTests.submit
+    options = base.DimmerControlTests.options
+    status = base.DimmerControlTests.status
 
     def as_model(self, product):
         inventory = self.store.inventory(); inventory['devices'][0]['product_id'] = product
@@ -76,10 +79,47 @@ class UnassignedDimmerReviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.journals()[-1]['status'], 'verified')
                 self.assertEqual(self.store.journals()[-1]['detail']['baseline']['target'], 0)
                 self.assertIsNone(self.store.journals()[-1]['detail']['source_group'])
-                # Now it has a destination: later changes need a tap again.
+                self.assertEqual((self.status()['state'], self.status()['group']), ('configured', 261))
+                # Accessory dimmers can review their new record. Anyplace still requires a tap.
                 self.runtime.native_observations.clear(); self.runtime.native_sequences.clear()
-                with self.assertRaisesRegex(ValueError, FRESH_OBSERVATION_REQUIRED):
-                    self.editor.preview_configuration(40001, 'native', 261)
+                if product == 91:
+                    self.assertTrue(self.editor.preview_configuration(40001, 'ha')['recorded'])
+                else:
+                    with self.assertRaisesRegex(ValueError, FRESH_OBSERVATION_REQUIRED):
+                        self.editor.preview_configuration(40001, 'ha')
+
+    async def test_new_accessory_owns_first_ha_target_and_can_switch_back(self):
+        self.as_model(91)
+        self.transport.native = False
+        acknowledging(self.transport)
+        first = await self.configure(self.editor.preview_configuration(40001, 'ha'))
+        self.assertTrue(first['acknowledged'])
+        self.runtime.session()
+        self.assertEqual((self.status()['state'], self.status()['mode'], self.status()['group']),
+                         ('configured', 'ha', first['group']))
+        review = self.editor.preview_configuration(40001, 'native', 261)
+        self.assertTrue(review['recorded'])
+        self.assertEqual(review['source_mode'], 'ha')
+        await self.configure(review)
+        again = self.editor.preview_configuration(40001, 'ha')
+        self.assertTrue(again['reuses_ha_target'])
+        self.assertEqual(again['group'], first['group'])
+        self.assertEqual(len(self.transport.frames), 2)
+        self.store.set('target_sources', {str(first['group']): [40099]})
+        self.assertFalse(self.editor.preview_configuration(40001, 'ha')['reuses_ha_target'])
+
+    async def test_missing_sequence_on_existing_accessory_is_not_first_setup(self):
+        self.as_model(91)
+        self.transport.command(261)
+        await self.configure(self.editor.preview_configuration(40001, 'ha'))
+        receipt = self.store.journals()[-1]
+        receipt['detail']['before']['sequence'] = None
+        self.store.db.execute('UPDATE journals SET detail=? WHERE id=?',
+                              (json.dumps(receipt['detail']), receipt['id']))
+        self.assertEqual(self.status()['state'], 'needs_review')
+        self.transport.command(receipt['detail']['reservation']['group_id'])
+        with self.assertRaisesRegex(ValueError, 'Protected source'):
+            self.editor.preview_configuration(40001, 'native', 261)
 
     async def test_review_window_expires_and_a_new_review_is_needed(self):
         preview = self.editor.preview_configuration(40001, 'native', 261)

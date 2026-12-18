@@ -105,6 +105,12 @@ def decode_controller(packet: Packet, authenticated_product=None):
               "payload": p.hex()}
     if len(p) >= 4:
         result["target"] = int.from_bytes(p[2:4], "big")
+        # A model-91 dimmer set to one light (setter flag 0) sends the documented direct
+        # form: the light in the MCP destination and 0 in the group field (seen on hardware
+        # 2026-12-09, dev102). Its target is the light.
+        if (authenticated_product == 91 and result["target"] == 0
+                and 32896 <= packet.mcp_address <= 65407):
+            result["target"] = packet.mcp_address
     # Shifted native Accessory layout is qualified only for inventory product 91.
     if (authenticated_product == 91 and len(p) == 10 and p[:2] == b"\x00\x0a"
             and p[4:6] == b"\x01\x00" and not any(p[7:])):

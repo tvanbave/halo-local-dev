@@ -88,6 +88,40 @@ def dimmer_identity(target, product, journals, retired_claims, retired_addresses
     return {'claim': claim['id'], 'claim_receipt': claim}
 
 
+def light_destination(address, devices, core_devices, retired_addresses=()):
+    """One light's own address as a direct Accessory dimmer destination (experimental).
+
+    The dimmer's setter takes any 16-bit destination and a light answers its own
+    address, so no group is needed. Only a known, unretired light in inventory qualifies.
+    The returned record keeps the ``group_id`` key so receipts stay one shape.
+    """
+    integer(address, 32896, 65407, 'light')
+    rows = [d for d in devices if d.get('device_id') == address]
+    device = core_devices.get(address)
+    if (len(rows) != 1 or rows[0].get('product_id') not in LIGHTS or not device
+            or device.product_id != rows[0]['product_id'] or address in retired_addresses):
+        raise ValueError('Expected a known light')
+    return {'group_id': address, 'kind': 'light', 'members': [address], 'protected': False}
+
+
+def is_light_destination(destination):
+    """True for the exact record ``light_destination`` builds; never for a group."""
+    address = destination.get('group_id') if isinstance(destination, dict) else None
+    return (type(address) is int and 32896 <= address <= 65407
+            and destination == {'group_id': address, 'kind': 'light', 'members': [address], 'protected': False})
+
+
+def setter_flag(destination):
+    """The byte after the destination in the dimmer setter.
+
+    1 is the captured group setting; 0 sets one device. With 0 the dimmer sends the
+    documented direct form (light in the MCP destination, 0 in the group field) and the
+    light obeys (hardware, 2026-12-09). dev101 sent 1 with a light's address: the dimmer
+    put the light in the group field and the light ignored it.
+    """
+    return 0 if is_light_destination(destination) else 1
+
+
 def _matches_identity(detail, identity):
     return {k: detail[k] for k in ('claim', 'claim_receipt', 'cloud_source') if k in detail} == identity
 
@@ -118,6 +152,9 @@ REVIEW_REFUSALS = {
     'Duplicate group member': 'That group lists a light twice. Check the group\'s members.',
     'Private target capacity exhausted': 'No free Home Assistant target is left on this bridge.',
     'Dimmer already uses this destination': 'The dimmer already controls that. There is nothing to change.',
+    'Expected a known light': 'That light is no longer in the device list. Choose another light or a group.',
+    'Direct light control is only available for Accessory dimmers':
+        'Only an Accessory dimmer can control a single light directly. Choose a group.',
 }
 
 
@@ -137,6 +174,15 @@ def _forward(sequence, previous):
              and 0 < ((sequence-previous) & 0xffffff) < 0x800000))
 
 
+def matches_native_destination(packet, event, destination):
+    """A direct tap must address the light itself, with zero in the group field."""
+    if not event or 'brightness' not in event or event.get('target') != destination:
+        return False
+    if 32896 <= destination <= 65407:
+        return packet.mcp_address == destination and packet.payload[2:4] == b'\0\0'
+    return True
+
+
 def _observed(detail, target, product_id, group):
     evidence = detail.get('observed', {})
     sequence = evidence.get('sequence')
@@ -144,10 +190,62 @@ def _observed(detail, target, product_id, group):
         payload = bytes.fromhex(evidence.get('payload', ''))
     except (ValueError, TypeError):
         return False
-    if not _forward(sequence, None):
+    if not _forward(sequence, None) or type(group) is not int:
         return False
-    event = decode_controller(Packet(sequence, target, 0x8000, 115, payload), product_id)
-    return bool(event and 'brightness' in event and event.get('target') == group)
+    # Legacy group receipts may omit the MCP address. Never infer a light's
+    # address from the requested assignment when evaluating the recorded tap.
+    destination = evidence.get('destination', 0x8000)
+    if type(destination) is not int:
+        return False
+    packet = Packet(sequence, target, destination, 0x73, payload)
+    return matches_native_destination(packet, decode_controller(packet, product_id), group)
+
+
+def setter_ack(token):
+    """The dimmer's reply to an accepted setter: ``00 1b <token> 01``.
+
+    Captured from the HALO app (``001b5001`` for token 0x50); the app finishes on it. It
+    proves the dimmer took this exact request, not which lights respond.
+    """
+    return bytes([0, 0x1b, token, 1])
+
+
+def _acknowledged(detail):
+    """True when a change finished on the dimmer's matching acknowledgement (dev104)."""
+    ack, token = detail.get('acknowledged'), detail.get('token')
+    return (isinstance(ack, dict) and 'observed' not in detail and type(token) is int and 0 <= token <= 255
+            and ack.get('payload') == setter_ack(token).hex() and _forward(ack.get('sequence'), None))
+
+
+def _evidence(detail):
+    """The tap or acknowledgement that finished a change; empty when there is none."""
+    evidence = detail.get('observed') or detail.get('acknowledged') or {}
+    return evidence if isinstance(evidence, dict) else {}
+
+
+def confirmed_dimmer_assignment(detail, target, product_id, group):
+    if is_light_destination(detail.get('reservation')) and detail.get('setter_flag') != 0:
+        return False
+    return _observed(detail, target, product_id, group) or (product_id == 91 and _acknowledged(detail))
+
+
+def _managed_sequence_valid(detail):
+    """The first local Accessory assignment has no earlier packet to compare against."""
+    sequence = _evidence(detail).get('sequence')
+    floor = detail.get('wake', detail.get('before', {})).get('sequence')
+    if type(floor) is int:
+        return _forward(sequence, floor)
+    # Match the exact unassigned review created by _plan. Imported dimmers,
+    # Anyplace wake reviews and previously programmed devices require a floor.
+    baseline = detail.get('baseline', {})
+    prior = detail.get('prior')
+    return (detail.get('product_id') == 91 and 'claim' in detail and 'cloud_source' not in detail
+            and 'wake' not in detail and not detail.get('recorded_baseline')
+            and detail.get('before') == {'target': UNASSIGNED_TARGET, 'sequence': None, 'target_generation': 0}
+            and baseline.get('target') == UNASSIGNED_TARGET and baseline.get('target_generation') == 0
+            and type(baseline.get('observed_ms')) is int and detail.get('source_group') is None
+            and isinstance(prior, list) and all(j.get('status') == 'cancelled' for j in prior)
+            and _forward(sequence, None))
 
 
 def _referenced_groups(journal):
@@ -157,6 +255,22 @@ def _referenced_groups(journal):
     if isinstance(managed, dict):
         groups += [managed.get('old'), managed.get('new')]
     return [g['group_id'] for g in groups if isinstance(g, dict) and type(g.get('group_id')) is int]
+
+
+def _forgotten_ordinary(address, journals):
+    """True when every retained record of ``address`` is an ordinary (unprotected) group.
+
+    Such a group was a direct lighting destination and has since been deleted. A protected
+    private target is never forgotten this way, so a missing one still refuses review.
+    """
+    found = []
+    for journal in journals:
+        d = journal.get('detail', {})
+        managed = d.get('managed', {}) if isinstance(d.get('managed'), dict) else {}
+        for group in [d.get('reservation'), d.get('source_group'), managed.get('old'), managed.get('new')] + list(d.get('reservations', [])):
+            if isinstance(group, dict) and group.get('group_id') == address:
+                found.append(group)
+    return bool(found) and all(group.get('protected') is False for group in found)
 
 
 def _private_safe(group, owner, journals, groups, sources=None, bindings=None):
@@ -197,13 +311,11 @@ def owned_dimmer_targets(target, product_id, journals, groups, *, retired_claims
                    and d.get('mode') == 'ha' and d.get('product_id') == product_id
                    and _matches_identity(d, identity) and d.get('assignment_attempted') is True
                    and d.get('assignment_read_back') is False and not d.get('dispatch_not_started')
-                   and type(d.get('wake', d.get('before', {})).get('sequence')) is int
-                   and _forward(d.get('observed', {}).get('sequence'),
-                                d.get('wake', d.get('before', {})).get('sequence')))
+                   and _managed_sequence_valid(d))
         reservation = d.get('reservation', {})
         group = reservation.get('group_id')
         if (not (initial or managed)
-                or not _observed(d, target, product_id, group)
+                or not confirmed_dimmer_assignment(d, target, product_id, group)
                 or not _private_safe(reservation, target, journals, groups, target_sources, bindings)):
             continue
         result[group] = {'reservation': copy.deepcopy(reservation), 'transaction': journal['id'], 'rank': rank}
@@ -213,18 +325,26 @@ def owned_dimmer_targets(target, product_id, journals, groups, *, retired_claims
 
 
 def dimmer_control_status(target, product_id, journals, groups, *, retired_claims=(),
-                          retired_addresses=(), target_sources=None, bindings=None, cloud_source=None):
-    """Latest accepted destination; reports neither physical tests nor readback."""
+                          retired_addresses=(), target_sources=None, bindings=None, cloud_source=None,
+                          lights=None):
+    """Latest accepted destination; reports neither physical tests nor readback.
+
+    ``lights`` holds the current unretired light addresses; without it a direct
+    light destination is never presented as configured. ``reason`` explains
+    needs_review: ``pending`` (a change waits for its test tap), ``destination_removed``
+    (the accepted group or light no longer exists) or ``unverified``.
+    """
     result = {'state': 'not_configured', 'configured': False, 'mode': None, 'group': None,
               'transaction': None, 'assignment_read_back': False}
     history = [j for j in journals if j['target'] == target and j['kind'] in KINDS
                and j['status'] != 'cancelled']
     if not history:
         return result
-    result['state'] = 'needs_review'
+    result.update(state='needs_review', reason='pending')
     latest = history[-1]
     if latest['status'] != 'verified':
         return result
+    result['reason'] = 'unverified'
     try:
         identity = dimmer_identity(target, product_id, journals, retired_claims, retired_addresses, cloud_source)
     except ValueError:
@@ -234,8 +354,9 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
         return result
     reservation = d.get('reservation', {})
     group = reservation.get('group_id')
-    if (type(group) is not int or not 256 <= group <= 24575
-            or not _observed(d, target, product_id, group)):
+    direct = is_light_destination(reservation)
+    if (type(group) is not int or not (256 <= group <= 24575 or direct and product_id == 91)
+            or not confirmed_dimmer_assignment(d, target, product_id, group)):
         return result
     if kind == 'dimmer_edit' and d.get('control_schema') == SCHEMA:
         mode = d.get('mode')
@@ -243,9 +364,7 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
                 or not _matches_identity(d, identity)
                 or d.get('assignment_attempted') is not True or d.get('assignment_read_back') is not False
                 or d.get('dispatch_not_started')
-                or type(d.get('wake', d.get('before', {})).get('sequence')) is not int
-                or not _forward(d.get('observed', {}).get('sequence'),
-                    d.get('wake', d.get('before', {})).get('sequence'))):
+                or not _managed_sequence_valid(d)):
             return result
     elif kind in ('accessory_setup', 'anyplace_setup'):
         mode = 'ha'
@@ -253,7 +372,7 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
         mode = 'native'
         if (d.get('product_id') != product_id
                 or type(d.get('baseline' if kind == 'accessory_native_setup' else 'before', {}).get('sequence')) is not int
-                or not _forward(d.get('observed', {}).get('sequence'),
+                or not _forward(_evidence(d).get('sequence'),
                     d.get('baseline' if kind == 'accessory_native_setup' else 'before', {}).get('sequence'))):
             return result
         if kind == 'accessory_native_setup' and (product_id != 91 or not _matches_identity(d, identity) or d.get('mode') != 'native'
@@ -267,11 +386,21 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
             target_sources=target_sources, bindings=bindings, cloud_source=cloud_source)
         if group not in owned:
             return result
+    elif direct:
+        if group not in (lights or ()):
+            result.update(reason='destination_removed', group=group, mode=mode, direct_light=True)
+            return result
     else:
         matches = [g for g in groups if g.get('group_id') == group]
-        if reservation.get('protected') is not False or len(matches) != 1 or matches[0].get('protected') is not False:
+        if reservation.get('protected') is not False or len(matches) > 1 or matches and matches[0].get('protected') is not False:
+            return result
+        if not matches:
+            result.update(reason='destination_removed', group=group, mode=mode)
             return result
     result.update(state='configured', configured=True, mode=mode, group=group, transaction=latest['id'])
+    if direct:
+        result['direct_light'] = True
+    result.pop('reason', None)
     return result
 
 
@@ -279,6 +408,7 @@ class ManagedDimmerConfiguration:
     def __init__(self, editor):
         self.editor, self.runtime = editor, editor.runtime
         self._unassigned_reviews = {}
+        self._recorded_reviews = {}
 
     def _never_configured(self, target, identity):
         """True only for a dimmer this bridge paired itself and has never seen or set a destination for.
@@ -308,6 +438,46 @@ class ManagedDimmerConfiguration:
         if stamp is None or not 0 <= now - stamp <= UNASSIGNED_REVIEW_MS:
             stamp = self._unassigned_reviews[target] = now
         return stamp
+
+    def _recorded_baseline(self, target, product, identity, latest, *, exclude=None):
+        """The current destination from this bridge's own accepted record, so review needs no tap.
+
+        Accessory dimmers only (Anyplace dimmers wake with a press anyway), never imported ones,
+        and never when the dimmer was heard sending somewhere else after that record. One window
+        per dimmer keeps review and confirm on the same baseline. Returns (before, stamp) or None.
+        """
+        r = self.runtime
+        if product != 91 or 'cloud_source' in identity:
+            self._recorded_reviews.pop(target, None)
+            return None
+        inventory = r.store.inventory()
+        journals = [j for j in r.store.journals() if j['id'] != exclude]
+        retired = r.store.get('retired_addresses', [])
+        lights = {d['device_id'] for d in inventory['devices'] if d['product_id'] in LIGHTS and d['device_id'] not in retired}
+        status = dimmer_control_status(target, product, journals, inventory['groups'],
+            retired_claims=r.store.get('retired_claims', []), retired_addresses=retired,
+            target_sources=r.store.get('target_sources', {}), bindings=stored_tables(r.store), lights=lights)
+        group = status['group'] if status['state'] == 'configured' or status.get('reason') == 'destination_removed' else None
+        record = next((j for j in reversed(journals) if j['target'] == target and j['kind'] in KINDS
+                       and j['status'] != 'cancelled'), None)
+        if record is not None and record['status'] != 'verified':
+            record = None
+        recorded = _evidence(record['detail']).get('sequence') if record else None
+        if type(group) is not int or not _forward(recorded, None):
+            self._recorded_reviews.pop(target, None)
+            return None
+        sequence, generation = recorded, 0
+        if latest is not None and _forward(latest[0].get('sequence'), recorded):
+            # Heard since the record: it must still be sending to the recorded destination.
+            if latest[0].get('target') != group:
+                self._recorded_reviews.pop(target, None)
+                return None
+            sequence, generation = latest[0]['sequence'], latest[0].get('target_generation', 0)
+        before = {'target': group, 'sequence': sequence, 'target_generation': generation}
+        now, stamp = r.clock(), self._recorded_reviews.get(target)
+        if stamp is None or not 0 <= now - stamp[0] <= UNASSIGNED_REVIEW_MS or stamp[1] != before:
+            stamp = self._recorded_reviews[target] = (now, copy.deepcopy(before))
+        return before, stamp[0]
 
     def _identity(self, target, product):
         r = self.runtime
@@ -350,7 +520,10 @@ class ManagedDimmerConfiguration:
             if not groups and imported and address != 24566 and not any(
                     address in _referenced_groups(j) for j in r.store.journals()):
                 return None  # HALO may omit this native target from its group list.
-        elif imported and address not in r.store.get('retired_addresses', []):
+            if not groups and address != 24566 and _forgotten_ordinary(address, r.store.journals()):
+                return None  # An ordinary group set here and since deleted: it owns nothing.
+        elif address not in r.store.get('retired_addresses', []):
+            # A light's own address: imported HALO dimmers, or a direct light set here.
             device = r.core.devices.get(address)
             if device and device.product_id in LIGHTS:
                 return None
@@ -362,7 +535,9 @@ class ManagedDimmerConfiguration:
         if mode not in ('ha', 'native') or mode == 'ha' and group is not None:
             raise ValueError('Expected native group or automatic owned HA destination')
         if mode == 'native':
-            integer(group, 256, 24575, 'group')
+            integer(group, 256, 65407, 'group')
+            if 24575 < group < 32896:
+                raise ValueError('Expected native group or automatic owned HA destination')
         device = r.core.devices.get(target)
         product = device.product_id if device else None
         flag = 'anyplace_editor' if product == 81 else 'dimmer_editor'
@@ -380,6 +555,7 @@ class ManagedDimmerConfiguration:
             raise ValueError('Dimmer inventory identity changed')
         baseline = r.native_observations.get(target)
         unassigned = None if baseline else self._unassigned_stamp(target, identity)
+        recorded = False
         if unassigned is not None:
             baseline = ({'target': UNASSIGNED_TARGET, 'sequence': None, 'target_generation': 0}, unassigned)
         elif (not baseline or not 0 <= r.clock()-baseline[1] <= 15000
@@ -387,13 +563,22 @@ class ManagedDimmerConfiguration:
                 or (imported and r.native_sequences.get(target) != baseline[0].get('sequence'))
                 or not _forward(baseline[0].get('sequence'), None)
                 or type(baseline[0].get('target_generation')) is not int):
-            raise ValueError(FRESH_OBSERVATION_REQUIRED)
+            known = self._recorded_baseline(target, product, identity, baseline)
+            if known is None:
+                raise ValueError(FRESH_OBSERVATION_REQUIRED)
+            baseline, recorded = known, True
         source = None if unassigned is not None else self._source_group(baseline[0]['target'], imported)
         owned = self._owned(target, product, identity)
         if source is not None and source.get('protected') is not False and source['group_id'] not in owned:
             raise ValueError('Protected source is not safely owned by this dimmer')
         newly_reserved, members = False, []
-        if mode == 'native':
+        if mode == 'native' and group >= 32896:
+            if product != 91:
+                raise ValueError('Direct light control is only available for Accessory dimmers')
+            destination = light_destination(group, inventory['devices'], r.core.devices,
+                                            r.store.get('retired_addresses', []))
+            members = self._members(destination)
+        elif mode == 'native':
             destinations = [g for g in inventory['groups'] if g['group_id'] == group]
             if len(destinations) != 1:
                 raise ValueError('Expected known native lighting group')
@@ -421,18 +606,23 @@ class ManagedDimmerConfiguration:
                 'before': copy.deepcopy(baseline[0]), 'generation': r.generation,
                 'prior': _history_snapshot(r.store, target),
                 'bindings': _binding_snapshot(r.store)}
+        if recorded:
+            plan['recorded_baseline'] = True
         revision = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return plan, revision
 
     def preview(self, target, mode, group=None):
         plan, revision = self._plan(target, mode, group)
         return {'target': target, 'mode': mode, 'group': plan['reservation']['group_id'],
+                'direct_light': is_light_destination(plan['reservation']),
                 'source_group': plan['baseline']['target'],
                 'source_mode': 'ha' if plan['source_group'] and plan['source_group']['protected'] else 'native',
                 'baseline': plan['baseline'], 'revision': revision,
-                'valid_for_ms': (UNASSIGNED_REVIEW_MS if plan['baseline']['target'] == UNASSIGNED_TARGET else 15000)
+                'valid_for_ms': (UNASSIGNED_REVIEW_MS if plan['baseline']['target'] == UNASSIGNED_TARGET
+                                 or plan.get('recorded_baseline') else 15000)
                                 - (self.runtime.clock()-plan['baseline']['observed_ms']),
                 'unassigned': plan['baseline']['target'] == UNASSIGNED_TARGET,
+                'recorded': plan.get('recorded_baseline') is True,
                 'reuses_ha_target': mode == 'ha' and not plan['new_reservation'],
                 'assignment_read_back': False}
 
@@ -463,6 +653,11 @@ class ManagedDimmerConfiguration:
             group = detail[name]
             if group is None and name == 'source_group':
                 continue
+            if is_light_destination(group):
+                if (detail['product_id'] != 91 or light_destination(group['group_id'], r.store.inventory()['devices'],
+                        r.core.devices, r.store.get('retired_addresses', [])) != group):
+                    raise ValueError('Reviewed dimmer destination changed')
+                continue
             if [g for g in groups if g['group_id'] == group['group_id']] != [group]:
                 raise ValueError('Reviewed dimmer destination changed')
             if group['protected'] and not _private_safe(group, target, r.store.journals(), groups,
@@ -483,7 +678,8 @@ class ManagedDimmerConfiguration:
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 120:
             raise ValueError('Expected timeout in (0, 120] seconds')
 
-    async def _observe(self, target, product, group, floor, generation, deadline, *, command=None, admission=None):
+    async def _observe(self, target, product, group, floor, generation, deadline, *, command=None, admission=None,
+                       token=None):
         r = self.runtime
         future = asyncio.get_running_loop().create_future()
         since = r.clock()
@@ -495,15 +691,22 @@ class ManagedDimmerConfiguration:
                     or not admitted_at <= when <= r.clock() or r.clock() >= deadline
                     or not _forward(packet.sequence, floor)):
                 return
+            if token is not None and packet.opcode == 0x73 and packet.payload == setter_ack(token):
+                # The dimmer took this exact request, as the HALO app accepts (dev104).
+                if not future.done():
+                    future.set_result({'acknowledged': True, 'sequence': packet.sequence,
+                        'payload': packet.payload.hex(), 'received_ms': when, 'destination': packet.mcp_address})
+                return
             event = decode_controller(packet, product)
             if not event or 'brightness' not in event:
                 return
-            if event.get('target') != group:
+            if not matches_native_destination(packet, event, group):
                 contradicted = True
                 if not future.done():
                     future.set_exception(RuntimeError('Conflicting native destination observed'))
             elif not future.done():
-                future.set_result({'sequence': packet.sequence, 'payload': packet.payload.hex(), 'received_ms': when})
+                future.set_result({'sequence': packet.sequence, 'payload': packet.payload.hex(), 'received_ms': when,
+                                   'destination': packet.mcp_address})
         def admitted():
             nonlocal admitted_at
             admission()
@@ -555,6 +758,8 @@ class ManagedDimmerConfiguration:
             detail = copy.deepcopy(plan)
             detail.update(control_schema=SCHEMA, token=token,
                           assignment_read_back=False, assignment_attempted=False)
+            if setter_flag(plan['reservation']) != 1:
+                detail['setter_flag'] = setter_flag(plan['reservation'])
             data = copy.deepcopy(r.store.inventory())
             if plan['new_reservation']:
                 data['groups'].append(copy.deepcopy(plan['reservation']))
@@ -588,6 +793,14 @@ class ManagedDimmerConfiguration:
                         if (latest is not None or r.native_sequences.get(target) is not None
                                 or not 0 <= r.clock()-plan['baseline']['observed_ms'] <= UNASSIGNED_REVIEW_MS):
                             raise ValueError('Reviewed native target changed or expired')
+                    elif plan.get('recorded_baseline'):
+                        # The bridge's own record, unchanged: nothing heard sending elsewhere since review.
+                        known = self._recorded_baseline(target, plan['product_id'], self._identity(target, plan['product_id']),
+                                                        latest, exclude=identifier)
+                        if (known is None or known[1] != plan['baseline']['observed_ms']
+                                or known[0] != plan['before']
+                                or not 0 <= r.clock()-plan['baseline']['observed_ms'] <= UNASSIGNED_REVIEW_MS):
+                            raise ValueError('Reviewed native target changed or expired')
                     elif (not latest or ('cloud_source' in detail and latest[0]['sequence'] != r.native_sequences.get(target))
                             or latest[0]['target'] != plan['baseline']['target']
                             or latest[0].get('target_generation') != plan['baseline']['target_generation']
@@ -605,17 +818,22 @@ class ManagedDimmerConfiguration:
                     validate()
                     dispatched = True
                 command = (target.to_bytes(2, 'little') + b'\x73\0\x1b\0\0' + bytes([token])
-                           + plan['reservation']['group_id'].to_bytes(2, 'big') + b'\x01\0\0')
+                           + plan['reservation']['group_id'].to_bytes(2, 'big')
+                           + bytes([setter_flag(plan['reservation'])]) + b'\0\0')
                 observed = await self._observe(target, plan['product_id'], plan['reservation']['group_id'],
-                    floor, generation, deadline, command=command, admission=admit)
+                    floor, generation, deadline, command=command, admission=admit,
+                    token=token if plan['product_id'] == 91 else None)
                 self._authority(identifier, detail)
-                detail['observed'] = observed
+                acknowledged = observed.pop('acknowledged', False) is True
+                detail['acknowledged' if acknowledged else 'observed'] = observed
                 self.editor.save(identifier, detail, 'uncertain')
-                # The owner's own test tap went to the new destination: that is the confirmation.
+                # The dimmer acknowledged this exact request, or the owner's tap went to the new
+                # destination: either is the confirmation.
                 finished = self._complete(identifier, detail)
                 return {'transaction': identifier, 'mode': mode, 'group': plan['reservation']['group_id'],
-                        'desired_behavior_observed': True, 'acceptance_required': False,
-                        'accepted_observed_behavior': True, 'assignment_read_back': False, **finished}
+                        'desired_behavior_observed': not acknowledged, 'acknowledged': acknowledged,
+                        'acceptance_required': False,
+                        'accepted_observed_behavior': not acknowledged, 'assignment_read_back': False, **finished}
             except BaseException as error:
                 operation_result = {'transaction': identifier, 'mode': mode,
                                     'group': plan['reservation']['group_id']}
@@ -679,7 +897,8 @@ class ManagedDimmerConfiguration:
         journal = self.editor.receipt(identifier)
         detail = journal['detail']
         if (journal['kind'] == 'dimmer_edit' and journal['status'] == 'verified'
-                and detail.get('control_schema') == SCHEMA and detail.get('observed')):
+                and detail.get('control_schema') == SCHEMA and detail.get('observed')
+                and _observed(detail, journal['target'], detail['product_id'], detail['reservation']['group_id'])):
             # Already finished when the bridge saw the test tap; accepting again changes nothing.
             return {'transaction': identifier, 'accepted_observed_behavior': True, 'already_accepted': True,
                     'mode': detail['mode'], 'group': detail['reservation']['group_id'], 'assignment_read_back': False}
@@ -711,6 +930,9 @@ class ManagedDimmerConfiguration:
         r = self.runtime
         journal = self.editor.receipt(identifier)
         target = journal['target']
+        if (not _managed_sequence_valid(detail) or not confirmed_dimmer_assignment(
+                detail, target, detail['product_id'], detail['reservation']['group_id'])):
+            raise ValueError('Dimmer confirmation does not match the reviewed destination')
         with r.store.transaction():
             inventory = copy.deepcopy(r.store.inventory())
             if detail['mode'] == 'ha':

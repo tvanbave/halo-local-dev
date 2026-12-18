@@ -20,6 +20,7 @@ make the relay silent. Any frame clears the misses. The first skip is short, so 
 strong light that went quiet once is tried again soon.
 """
 import time
+from collections import deque
 
 SILENT_AFTER_MS = 60_000
 SILENT_MIN_SENDS = 3
@@ -42,6 +43,12 @@ class RelayHealth:
         self.address = None
         self._reset()
         self.last_switch = None
+        self.started_ms = self.clock()
+        self.connected_ms = None
+        self.history = deque(maxlen=12)
+        self.connections = 0
+        self.failures = 0
+        self.silences = 0
 
     def _reset(self):
         self.unanswered = 0
@@ -70,8 +77,20 @@ class RelayHealth:
     def start(self, address):
         self.address = address
         self._reset()
+        self.connected_ms = self.clock()
+        self.connections += 1
+        self._silent_exit = False
 
-    def stop(self):
+    def stop(self, *, failed=False):
+        if failed:
+            self.failures += 1
+        if self.connected_ms is not None:
+            self.history.appendleft({
+                'address': self.address, 'ended_at': int(self.wall()),
+                'duration_ms': max(0, self.clock() - self.connected_ms),
+                'reason': 'silent' if self._silent_exit else 'error' if failed else 'disconnected',
+                'frames': self.frames, 'writes': self.total_sent})
+        self.connected_ms = None
         self.address = None
         self._reset()
 
@@ -136,6 +155,8 @@ class RelayHealth:
                 and self.clock() - self.first_unanswered_ms >= SILENT_AFTER_MS)
 
     def mark_silent(self):
+        self._silent_exit = True
+        self.silences += 1
         address, now = self.address, int(self.wall())
         waited = self.clock() - self.first_unanswered_ms if self.first_unanswered_ms is not None else 0
         records = self._records()
@@ -157,7 +178,12 @@ class RelayHealth:
                 if isinstance(record, dict) and isinstance(record.get('until'), (int, float)) and record['until'] > now}
 
     def status(self):
+        now = self.clock()
         return {'watching': self.address, 'unanswered_writes': self.unanswered,
+                'uptime_ms': max(0, now - self.started_ms),
+                'connected_ms': max(0, now - self.connected_ms) if self.connected_ms is not None else None,
+                'connections': self.connections, 'frames': self.frames, 'failures': self.failures, 'silent_switches': self.silences,
+                'history': [dict(item) for item in self.history],
                 'silent_for_ms': (self.clock() - self.first_unanswered_ms) if self.first_unanswered_ms is not None else 0,
                 'quiet_for_ms': (self.clock() - self.last_heard_ms) if self.address is not None else 0,
                 'probes': self.probes, 'probe_misses': self.probe_misses,

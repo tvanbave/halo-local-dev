@@ -633,7 +633,8 @@ class Runtime:
                     or target == 24566 or target in self.quarantined_groups()):
                 return
             members = list(group['members'])
-        elif target == 0 and packet.mcp_address in self.core.devices:
+        elif target in (0, packet.mcp_address) and packet.mcp_address in self.core.devices:
+            # dev102: the model-91 decoder already reports the destination as the target.
             # The documented direct command uses the MCP destination, with zero
             # in the group field. Never reinterpret an unknown group as a light.
             target, members = packet.mcp_address, [packet.mcp_address]
@@ -1668,6 +1669,7 @@ class Runtime:
         delay = 1
         self._bluetooth_startup_failures = 0
         while True:
+            link_failed = False
             try:
                 await self.transport.connect()
                 self.relay_identity.start(getattr(self.transport, 'address', None))
@@ -1691,13 +1693,14 @@ class Runtime:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                link_failed = True
                 self.last_error = "bluetooth_connection_failed"
                 if self._bluetooth_startup_failures is not None:
                     self._bluetooth_startup_failures = min(self._bluetooth_startup_failures + 1, BLUETOOTH_STARTUP_FAILURE_NOTICE)
             finally:
                 self.mesh_ready = False
                 self.relay_identity.stop()
-                self.relay_health.stop()
+                self.relay_health.stop(failed=link_failed)
                 await self.transport.disconnect()
                 for _, future, _ in self.waiters:
                     if not future.done():

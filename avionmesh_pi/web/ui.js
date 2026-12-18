@@ -593,7 +593,7 @@ async function saveNewRoom(id) {
   renderSoon();
 }
 let drawerReturnFocus = null;
-function go(view, receipt = null) { if (typeof Ops !== 'undefined') Ops.selected = view === 'operations' ? receipt : null; if (view === 'scenes') refreshScenes(); activeNativeSelect = null; S.view = view; S.drawer = null; try { localStorage.setItem('halo-view', view); } catch (e) {} render(); window.scrollTo(0, 0); }
+function go(view, receipt = null) { if (typeof Ops !== 'undefined') Ops.selected = view === 'operations' ? receipt : null; if (view === 'scenes') refreshScenes(); if (view === 'diagnostics') loadRelayInfo(true); activeNativeSelect = null; S.view = view; S.drawer = null; try { localStorage.setItem('halo-view', view); } catch (e) {} render(); window.scrollTo(0, 0); }
 function openDrawer(kind, id) { drawerReturnFocus = document.activeElement; activeNativeSelect = null; S.drawer = {kind, id}; render(); focusDialog(); }
 function closeDrawer(force) {
   if (force !== true && S.drawer?.kind === 'scene' && sceneDraft?.dirty && !sceneRunning()) {
@@ -1096,10 +1096,11 @@ function settleAccessoryRequests() {
     if (r.action === 'configure_control' && dev(id)?.product_type === r.model &&
         typeof j.result?.transaction === 'string' && j.result.transaction.length > 0 &&
         j.result.mode === r.mode && j.result.group === r.destination) r.transaction = j.result.transaction;
-    if (r.action === 'configure_control' && j.state === 'completed' && j.result?.accepted_observed_behavior === true &&
+    if (r.action === 'configure_control' && j.state === 'completed' &&
+        (j.result?.accepted_observed_behavior === true || j.result?.acknowledged === true) &&
         j.result.acceptance_required === false && typeof j.result.transaction === 'string' &&
         j.result.mode === r.mode && j.result.group === r.destination) {
-      // The bridge saw the test tap reach the new destination and finished the change itself.
+      // The dimmer acknowledged the change, or the bridge saw a test tap reach the new destination.
       Object.assign(r, {pending:false, completed:true, review:false, transaction:j.result.transaction,
         message:j.result.mode === 'native' ? `Done. The dimmer now controls ${gName(j.result.group)}. Test On, Off and dimming.`
           : 'Done. The dimmer now sends to its Home Assistant target. Set up the Home Assistant automation next.'});
@@ -1123,11 +1124,13 @@ function settleAccessoryRequests() {
     const nativeSetup = r.action === 'setup_native' && r.model === 91 && dev(id)?.product_type === 91 && j.state === 'completed' &&
       typeof j.result?.transaction === 'string' && j.result.transaction.length > 0 &&
       j.result.mode === 'native' && j.result.group === r.group && j.result.assignment_read_back === false &&
-      j.result?.ready === true && j.result.native_behavior_observed === true &&
+      j.result?.ready === true && (j.result.native_behavior_observed === true || j.result.acknowledged === true) &&
       direct?.state === 'configured' && direct.transaction === j.result.transaction && direct.target === r.group;
     if (nativeSetup) {
       Object.assign(r, {pending:false, completed:true, review:false,
-        message:'Direct group setup completed. Test On, Off and held dimming; this control works without Home Assistant.'});
+        message:direct.direct_light
+          ? `Direct light setup completed: the dimmer controls ${destName(r.group)} by itself. Test On, Off and held dimming; this is experimental and works without Home Assistant.`
+          : 'Direct group setup completed. Test On, Off and held dimming; this control works without Home Assistant.'});
     } else if (ownedSetup && j.result.ready === true) {
       Object.assign(r, {pending:false, completed:true, review:false, message:anyplace
         ? 'Experimental setup recorded: a command to this Anyplace dimmer’s owned HA target was observed. Stored assignments were not read back. Home Assistant receipt and physical isolation still need testing.'
@@ -1178,11 +1181,12 @@ async function accessoryRequest(id, action, path, body) {
     r.message = action === 'configure_control'
       ? r.model === 81
         ? 'Wake the Anyplace dimmer now: press the bottom Wake-Up button once, then tap On once and release. The change finishes when the bridge sees that tap.'
-        : 'Waiting for the dimmer. Tap On once and release. The change finishes when the bridge sees that tap.'
+        : 'Sending the change. It usually finishes within a few seconds, when the dimmer confirms it. If this message stays, tap On once and release.'
       : r.model === 81
       ? action === 'setup_ha' ? 'Experimental setup accepted. Follow the wake prompt below; do not start another setup.'
         : 'Wake the Anyplace dimmer now: press the small Wake-Up button on the bottom once, then use On, Off or the slider to observe its target. If it times out, review the operation before another change.'
-      : ['setup_ha','setup_native'].includes(action) ? 'Setup accepted. Wait for the button prompt below; do not press the dimmer yet.'
+      : action === 'setup_native' ? 'Setup accepted. It usually finishes within a few seconds. Press On only if the bridge asks.'
+      : action === 'setup_ha' ? 'Setup accepted. Wait for the button prompt below; do not press the dimmer yet.'
         : 'Waiting for the dimmer. Press On or adjust its brightness now. The bridge will observe the target; allow up to two minutes.';
   } catch (e) {
     Object.assign(r, {pending:false, review:!operationNotStarted(e.details),
@@ -1197,23 +1201,17 @@ function openAccessoryNativeSetup(id, preselect = null) {
   const groups = lightingGroups().filter(g => g.members.length).sort((a, b) => a.name.localeCompare(b.name));
   accessoryReview = {id, action:'setup_native', instance:S.status.instance};
   modal(`<h3>Set up direct control</h3><p>${esc(dev(id).name)} will control the selected group or light directly, even when Home Assistant is offline.</p>
-    <label for="accessoryGroup">Group or light</label><select id="accessoryGroup" onchange="updateSingleLightNote('accessoryGroup','accessoryGroupStatus','accessoryNativeStart')"><option value="">Choose a group or light</option>${dimmerTargetOptions(groups, preselect)}</select>
+    <label for="accessoryGroup">Group or light</label><select id="accessoryGroup" onchange="updateSingleLightNote('accessoryGroup','accessoryGroupStatus')"><option value="">Choose a group or light</option>${dimmerTargetOptions(groups, preselect)}</select>
     <p id="accessoryGroupStatus" role="status"></p>
-    <p>For a newly paired dimmer. Start setup, then wait for “Press On once now” in the dimmer details before pressing and releasing On. Allow up to two minutes. An uncertain change will not be sent again.</p>
+    <p>For a newly paired dimmer. Start setup; it usually finishes within a few seconds, when the dimmer confirms it. If the dimmer details show “Press On once now”, press and release On. Allow up to two minutes. An uncertain change will not be sent again.</p>
     <div class="row"><button id="accessoryNativeStart" class="btn primary" onclick="confirmAccessoryNativeSetup()">Start direct setup</button><button class="btn" onclick="closeModal()">Cancel</button></div>`);
-  updateSingleLightNote('accessoryGroup', 'accessoryGroupStatus', 'accessoryNativeStart');
+  updateSingleLightNote('accessoryGroup', 'accessoryGroupStatus');
 }
 function confirmAccessoryNativeSetup() {
-  const light = singleLightChoice('accessoryGroup');
-  if (light !== null) {
-    const r = accessoryReview;
-    if (!r || r.action !== 'setup_native' || r.instance !== S.status.instance || !accessoryAllowed(r.id, r.action)) return;
-    return createSingleLightGroup(light, 'accessoryGroupStatus', group => openAccessoryNativeSetup(r.id, group));
-  }
   const r = accessoryReview, group = Number($('#accessoryGroup')?.value);
   if (!r || r.action !== 'setup_native' || r.instance !== S.status.instance ||
-      !accessoryAllowed(r.id, r.action) || !lightingGroups().some(g => g.group_id === group && g.members.length)) {
-    toast('Choose a lighting group and check that the bridge is ready.'); return;
+      !accessoryAllowed(r.id, r.action) || !dimmerDestinationValid(group)) {
+    toast('Choose a group or light and check that the bridge is ready.'); return;
   }
   closeModal(); accessoryReview = null;
   accessoryRequest(r.id, r.action, '/api/controller/setup-native', {target:r.id, group});
@@ -1242,77 +1240,34 @@ function confirmAccessoryNative() {
   closeModal(); accessoryReview = null;
   accessoryRequest(r.id, r.action, '/api/dimmer/assign', {target:r.id, group, baseline:r.baseline});
 }
-/* ---------- one light as a dimmer destination (dev100) ---------- */
-// A dimmer's stored destination is a group. Choosing one light uses a group that
-// holds only that light, or first creates one with the ordinary group steps: a
-// named group, then one verified membership change. Nothing is retried.
-let singleLightBusy = false;
-function singleLightGroup(id) {
-  return lightingGroups().find(g => !g.protected && g.members.length === 1 && g.members[0] === id) || null;
-}
-function dimmerTargetOptions(groups, selected) {
-  const lights = (S.groupWorkflow?.lights || []).filter(d => dev(d.target) && (d.eligible || singleLightGroup(d.target)))
-    .map(d => ({id:d.target, name:dev(d.target).name, group:singleLightGroup(d.target)})).sort((a, b) => a.name.localeCompare(b.name));
+/* ---------- one light as a direct dimmer destination (dev101, experimental) ---------- */
+// An Accessory dimmer can command one light by the light's own address, so no group is
+// created or changed. Anyplace dimmers are offered groups only. The bridge re-checks the light.
+const DIRECT_LIGHT_TYPES = [90, 93, 94, 97, 134, 137, 162, 167];
+const directLights = () => (S.devices || []).filter(d => DIRECT_LIGHT_TYPES.includes(d.product_type))
+  .sort((a, b) => String(a.name).localeCompare(String(b.name), undefined, {numeric:true}));
+const isDirectLight = id => Number.isInteger(id) && id >= 32896 && id <= 65407 && directLights().some(d => d.avion_id === id);
+// Name of a dimmer destination: a group's name, or a light's name.
+const destName = id => isDirectLight(id) || id >= 32896 ? (dev(id)?.name || 'Light #' + id) : gName(id);
+function dimmerTargetOptions(groups, selected, model = 91) {
   const groupOptions = groups.map(g => `<option value="${g.group_id}" ${selected === g.group_id ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
-  if (!lights.length) return groupOptions;
-  return `<optgroup label="Groups">${groupOptions}</optgroup><optgroup label="Single light">${lights.map(l =>
-    `<option value="${l.group ? l.group.group_id : 'light:' + l.id}">${esc(l.name)}</option>`).join('')}</optgroup>`;
+  const lightList = model === 91 ? directLights() : [];
+  if (!lightList.length) return groupOptions;
+  return `<optgroup label="Groups">${groupOptions}</optgroup><optgroup label="Single light (experimental)">${lightList.map(d =>
+    `<option value="${d.avion_id}" ${selected === d.avion_id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</optgroup>`;
 }
-function singleLightChoice(selectId) {
-  const match = /^light:(\d+)$/.exec($('#' + selectId)?.value || '');
-  return match ? Number(match[1]) : null;
-}
-function singleLightReady(id) {
-  // Any group change still under review (including an earlier attempt here) stops this.
-  return feat('group_metadata') && !singleLightBusy && !groupBusy && groupProgrammingReady() && !singleLightGroup(id) &&
-    !lightingGroups().some(g => groupBlocked(g.group_id)) &&
-    (S.groupWorkflow?.lights || []).some(d => d.eligible && d.target === id);
-}
-function singleLightName(id) {
-  const name = dev(id)?.name || 'Light ' + id;
-  const taken = lightingGroups().some(g => g.name.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase());
-  return (taken ? name + ' (light)' : name).slice(0, 128);
+// True for a group with lights, or (Accessory dimmers only) one known light.
+function dimmerDestinationValid(id, model = 91) {
+  return lightingGroups().some(g => g.group_id === id && g.members.length) || model === 91 && isDirectLight(id);
 }
 function singleLightNote(id) {
-  return singleLightReady(id)
-    ? `${dev(id)?.name || 'This light'} is not in a group of its own yet. Dimmers control a group, so the bridge will first create the group “${singleLightName(id)}” and add only this light to it. You then start the dimmer setup with that group.`
-    : 'Group programming is unavailable or busy. Try again when the bridge is ready.';
+  return isDirectLight(id)
+    ? `Experimental: the dimmer will control only ${dev(id).name}, by the light’s own address. No group is created and the light is not changed. Test On, Off and dimming afterwards.`
+    : '';
 }
-function updateSingleLightNote(selectId, statusId, buttonId = null) {
-  const light = singleLightChoice(selectId), node = $('#' + statusId), button = buttonId && $('#' + buttonId);
-  if (node) node.textContent = light === null ? '' : singleLightNote(light);
-  if (button) button.textContent = light === null ? 'Start direct setup' : 'Create its group';
-}
-async function createSingleLightGroup(id, statusId, resume) {
-  if (!singleLightReady(id)) return toast('Group programming is unavailable or busy. Try again when the bridge is ready.');
-  const name = singleLightName(id), light = dev(id)?.name || 'Light ' + id;
-  const status = text => { const node = $('#' + statusId); if (node) node.textContent = text; };
-  if (!confirm(`Create the group “${name}” and add ${light} to it? This changes the light’s stored group membership.`)) return;
-  if (!singleLightReady(id)) return toast('Status changed during confirmation. Choose the light again.');
-  singleLightBusy = true; groupBusy = true;
-  let group = null, failure = null;
-  try {
-    status('Creating the group…');
-    const created = await api('/api/metadata', {operation:'create_group', revision:S.revision, name});
-    group = created.group_id; S.revision = created.revision;
-    await refreshSnapshot(true);
-    status(`Adding ${light} to the group. Do not repeat this request.`);
-    groupOutcomes.set(group, {blocked:true, known:false, at:Date.now(), member:true, message:'Programming the light. Do not repeat this request.'});
-    const result = await api('/api/rooms/membership', {targets:[id], group, member:true});
-    groupOutcomes.set(group, {...result, member:true, known:true, at:Date.now(), blocked:result.physical_memberships_verified !== true});
-    if (result.physical_memberships_verified !== true) failure = `The group was created, but ${light} was not confirmed in it. Open the group to review it before another change. Nothing will be retried.`;
-  } catch (e) {
-    failure = group === null
-      ? ([400,401,403,409,501].includes(e.status) ? 'Group not created. ' + e.message : 'Group creation outcome unknown. Reload before trying again.')
-      : `The group was created, but adding ${light} was not confirmed. ${e.message} Review Operations before another change. Nothing will be retried.`;
-    if (group !== null && !operationNotStarted(e.details))
-      groupOutcomes.set(group, {blocked:true, known:!!e.status && e.status < 500, at:Date.now(), transaction:e.details?.transaction, message:failure});
-    else if (group !== null) groupOutcomes.delete(group);
-  } finally { singleLightBusy = false; groupBusy = false; }
-  try { await refreshSnapshot(true); } catch (e) { failure = failure || 'The group was created, but the view could not refresh. Reload, then choose the light again.'; }
-  if (failure) { status(failure); toast(failure); return failure; }
-  toast(`${light} now has its own group. Continue the dimmer setup.`);
-  resume(group);
+function updateSingleLightNote(selectId, statusId) {
+  const node = $('#' + statusId), value = Number($('#' + selectId)?.value);
+  if (node) node.textContent = singleLightNote(value);
 }
 /* ---------- change an existing dimmer's control mode ---------- */
 let dimmerControlReview = null;
@@ -1331,14 +1286,19 @@ function sameDimmerBaseline(a, b) {
 const dimmerUnassigned = baseline => baseline?.target === 0;
 const dimmerNeverConfigured = id => { const v = keypadView(id), c = v?.control_configuration;
   return !!v && !v.imported_ha_control && !v.observed_target && !c?.configured && c?.state !== 'needs_review'; };
+// An Accessory dimmer with a destination on record: the bridge reviews from that record, no tap.
+const dimmerKnownTarget = id => { const v = keypadView(id), c = v?.control_configuration;
+  return !!v && dev(id)?.product_type === 91 && !v.imported_ha_control &&
+    (c?.configured === true || c?.reason === 'destination_removed'); };
 function dimmerControlReviewValid(r) {
   const choice = dimmerControlChoice(), v = r && keypadView(r.id);
   return !!r?.preview && dimmerControlReview === r && r.instance === S.status.instance &&
     dev(r.id)?.product_type === r.model && dimmerControlReady(r.id, choice.mode) &&
     choice.mode === r.choice.mode && choice.group === r.choice.group && Date.now() < r.deadline &&
     (dimmerUnassigned(r.preview.baseline) ? !v?.observed_target
+      : r.preview.recorded === true ? r.model === 91
       : sameDimmerBaseline(v?.observed_target?.baseline, r.preview.baseline)) &&
-    (choice.mode === 'ha' || lightingGroups().some(g => g.group_id === choice.group && g.members.length));
+    (choice.mode === 'ha' || dimmerDestinationValid(choice.group, r.model));
 }
 function updateDimmerControlReview() {
   const r = dimmerControlReview, status = $('#dimmerControlStatus'), mode = $('#dimmerControlMode');
@@ -1349,10 +1309,11 @@ function updateDimmerControlReview() {
   const current = r.instance === S.status.instance && dev(r.id)?.product_type === r.model;
   let message = r.message || (observed?.baseline && observed.valid_for_ms > 0
     ? 'Recent input received. Review your choice, then confirm while the observation is fresh.'
-    : dimmerNeverConfigured(r.id) ? 'Choose a group, then Review change. This dimmer has no destination yet, so it sends nothing when tapped; no tap is needed to review.'
+    : dimmerNeverConfigured(r.id) ? 'Choose a destination, then Review change. This dimmer has no destination yet, so no tap is needed to review.'
+    : dimmerKnownTarget(r.id) ? 'Choose a destination, then Review change. The bridge knows the current target, so no tap is needed.'
     : 'Choose Review change, then tap On on the dimmer once and release it. This observes the current target; it does not change the assignment.');
-  const light = choice.mode === 'native' ? singleLightChoice('dimmerControlGroup') : null;
-  if (light !== null && !r.busy && !r.message) message = singleLightNote(light);
+  const light = choice.mode === 'native' && r.model === 91 && isDirectLight(choice.group) ? choice.group : null;
+  if (light !== null && !r.busy && !r.message) message = singleLightNote(light) + ' ' + message;
   if (!current) message = 'The bridge restarted. Close this form and review the control again.';
   else if (choice.mode === 'ha' && !keypadMqttReady()) message = 'Connect MQTT in Settings before choosing Home Assistant.';
   else if (r.preview && !dimmerControlReviewValid(r)) message = dimmerUnassigned(r.preview.baseline)
@@ -1360,11 +1321,9 @@ function updateDimmerControlReview() {
     : 'The review changed or expired. Tap On once, then review again. No change has been sent.';
   status.textContent = message;
   const previewButton = $('#dimmerControlPreview'), applyButton = $('#dimmerControlApply');
-  if (previewButton) previewButton.textContent = light !== null ? 'Create its group' : 'Review change';
-  if (previewButton) previewButton.disabled = light !== null ? r.busy || !current || !singleLightReady(light) :
-    r.busy || !current || !dimmerControlReady(r.id, choice.mode) ||
+  if (previewButton) previewButton.disabled = r.busy || !current || !dimmerControlReady(r.id, choice.mode) ||
     (keypadView(r.id)?.imported_ha_control && !(observed?.baseline && observed.valid_for_ms > 0)) ||
-    !['native', 'ha'].includes(choice.mode) || choice.mode === 'native' && !lightingGroups().some(g => g.group_id === choice.group && g.members.length);
+    !['native', 'ha'].includes(choice.mode) || choice.mode === 'native' && !dimmerDestinationValid(choice.group, r.model);
   if (applyButton) applyButton.disabled = r.busy || !dimmerControlReviewValid(r);
 }
 function changeDimmerControlChoice() {
@@ -1382,13 +1341,13 @@ function openDimmerControl(id, preselect = null) {
   dimmerControlReview = {id, model, instance:S.status.instance, preview:null, busy:false};
   modal(`<h3>Choose what ${esc(dev(id).name)} controls</h3>
     ${imported ? '<input id="dimmerControlMode" type="hidden" value="ha">' : `<label for="dimmerControlMode">Control mode</label><select id="dimmerControlMode" class="inp" onchange="changeDimmerControlChoice()">
-      <option value="native" ${mode === 'native' ? 'selected' : ''}>Direct group or light</option>
+      <option value="native" ${mode === 'native' ? 'selected' : ''}>${model === 91 ? 'Direct group or light' : 'Direct group'}</option>
       <option value="ha" ${mode === 'ha' ? 'selected' : ''}>Home Assistant</option></select>`}
-    <div id="dimmerControlGroupRow"><label for="dimmerControlGroup">Group or light</label><select id="dimmerControlGroup" class="inp" onchange="changeDimmerControlChoice()"><option value="">Choose a group or light</option>${dimmerTargetOptions(groups, selected)}</select></div>
-    <p>${imported ? 'This replaces the imported dimmer’s lighting target with an empty target. A Home Assistant automation chooses which lights respond to On, Off and brightness.' : 'Direct group controls these lights without Home Assistant. Home Assistant control uses a dedicated event target; choose the lights in a Home Assistant automation. Switching to direct control does not disable an existing HA automation.'}</p>
-    <p>${dimmerNeverConfigured(id) ? 'This dimmer has no destination yet, so Review change does not need a tap.' : 'Choose Review change, then tap On on the dimmer once and release it within 20 seconds.'} ${model === 81 ? 'After confirming, press the small Wake-Up button on the bottom once immediately, then tap On once and release.' : 'After confirming, tap On once and release.'} The change finishes as soon as the bridge sees that tap go to the new destination.</p>
+    <div id="dimmerControlGroupRow"><label for="dimmerControlGroup">${model === 91 ? 'Group or light' : 'Lighting group'}</label><select id="dimmerControlGroup" class="inp" onchange="changeDimmerControlChoice()"><option value="">${model === 91 ? 'Choose a group or light' : 'Choose a group'}</option>${dimmerTargetOptions(groups, selected, model)}</select></div>
+    <p>${imported ? 'This replaces the imported dimmer’s lighting target with an empty target. A Home Assistant automation chooses which lights respond to On, Off and brightness.' : 'Direct control works even when Home Assistant is offline. Home Assistant control needs an automation to choose the lights. Switching to direct control does not disable an existing HA automation.'}</p>
+    <p>${dimmerNeverConfigured(id) ? 'This dimmer has no destination yet, so Review change does not need a tap.' : dimmerKnownTarget(id) ? 'Review change uses the bridge’s record of the current target, so no tap is needed.' : 'Choose Review change, then tap On on the dimmer once and release it within 20 seconds.'} ${model === 81 ? 'After confirming, press the small Wake-Up button on the bottom once immediately, then tap On once and release. The change finishes as soon as the bridge sees that tap go to the new destination.' : 'After confirming, wait a few seconds: the change finishes when the dimmer confirms it. If it doesn’t, tap On once and release.'}</p>
     <p id="dimmerControlStatus" role="status"></p>
-    <p class="hint">A review lasts at most 15 seconds. The bridge checks observed input; stored assignment readback is unavailable. An uncertain write is never repeated automatically.</p>
+    <p class="hint">Confirm within the review window. If it expires, review again. An uncertain write is never repeated automatically.</p>
     <div class="row"><button id="dimmerControlPreview" class="btn" onclick="previewDimmerControl()">Review change</button>
       <button id="dimmerControlApply" class="btn primary" onclick="confirmDimmerControl()" disabled>Confirm change</button>
       <button class="btn" onclick="closeModal()">Cancel</button></div>`);
@@ -1397,22 +1356,12 @@ function openDimmerControl(id, preselect = null) {
 const DIMMER_TAP_WAIT_MS = 20000;
 async function previewDimmerControl() {
   const r = dimmerControlReview, choice = dimmerControlChoice();
-  const light = choice.mode === 'native' ? singleLightChoice('dimmerControlGroup') : null;
-  if (light !== null) {
-    if (!r || r.busy || r.instance !== S.status.instance || !accessoryAllowed(r.id, 'configure_control')) return;
-    r.busy = true; updateDimmerControlReview();
-    try {
-      const failure = await createSingleLightGroup(light, 'dimmerControlStatus', group => openDimmerControl(r.id, group));
-      if (typeof failure === 'string') r.message = failure;
-    }
-    finally { r.busy = false; if (dimmerControlReview === r) updateDimmerControlReview(); }
-    return;
-  }
   if (!r || r.busy || !$('#dimmerControlMode') || r.instance !== S.status.instance || !dimmerControlReady(r.id, choice.mode)) return;
-  if (!['ha','native'].includes(choice.mode) || choice.mode === 'native' && !lightingGroups().some(g => g.group_id === choice.group && g.members.length)) return;
+  if (!['ha','native'].includes(choice.mode) || choice.mode === 'native' && !dimmerDestinationValid(choice.group, r.model)) return;
   const observed = keypadView(r.id)?.observed_target;
   r.busy = true; r.preview = null;
   r.message = observed?.baseline && observed.valid_for_ms > 1000 || dimmerNeverConfigured(r.id) ? 'Checking the current target and your choice…'
+    : dimmerKnownTarget(r.id) ? 'Checking the current target and your choice… If this takes more than a moment, tap On once and release.'
     : 'Tap On on the dimmer now, once, and release it. Waiting up to 20 seconds…';
   updateDimmerControlReview();
   try {
@@ -1420,22 +1369,25 @@ async function previewDimmerControl() {
     const result = await api('/api/dimmer/preview', {target:r.id, ...choice, wait_ms:DIMMER_TAP_WAIT_MS});
     const answered = Date.now();
     // A tap heard while waiting may not be in this page's snapshot yet; confirming needs both to match.
-    if (result?.baseline && !dimmerUnassigned(result.baseline) && !sameDimmerBaseline(keypadView(r.id)?.observed_target?.baseline, result.baseline))
+    if (result?.baseline && !dimmerUnassigned(result.baseline) && result.recorded !== true &&
+        !sameDimmerBaseline(keypadView(r.id)?.observed_target?.baseline, result.baseline))
       await refreshSnapshot().catch(() => {});
     if (dimmerControlReview !== r || !$('#dimmerControlMode') || r.instance !== S.status.instance || dev(r.id)?.product_type !== r.model)
       throw Error('The controller or bridge changed. Close and review again.');
     const latestChoice = dimmerControlChoice();
     if (latestChoice.mode !== choice.mode || latestChoice.group !== choice.group) throw Error('Your selection changed. Review it again.');
-    if (result.target !== r.id || result.mode !== choice.mode || !Number.isInteger(result.group) || result.group < 256 || result.group > 24575 ||
+    const directLight = choice.mode === 'native' && r.model === 91 && isDirectLight(choice.group);
+    if (result.target !== r.id || result.mode !== choice.mode || !Number.isInteger(result.group) ||
+        (directLight ? result.direct_light !== true : result.group < 256 || result.group > 24575) ||
         choice.mode === 'native' && result.group !== choice.group || typeof result.revision !== 'string' || !/^[a-f0-9]{64}$/.test(result.revision) ||
         !result.baseline || !Number.isFinite(result.valid_for_ms) || result.valid_for_ms <= 0)
       throw Error('The bridge did not return a valid control review.');
-    r.preview = result; r.choice = choice; r.deadline = answered + Math.min(15000, result.valid_for_ms);
+    r.preview = result; r.choice = choice; r.deadline = answered + Math.min(result.recorded || result.unassigned ? 60000 : 15000, result.valid_for_ms);
     const wake = r.model === 81 ? 'press the small Wake-Up button on the bottom once, then ' : '';
     r.message = dimmerUnassigned(result.baseline)
-      ? `Reviewed: ${choice.mode === 'native' ? `direct control of ${gName(choice.group)}` : 'Home Assistant control'}. This dimmer has no destination yet, so no tap was needed. Confirm now, then ${wake}tap On once to test it.`
-      : choice.mode === 'native' ? `Reviewed: direct control of ${gName(choice.group)}. Confirm now, then test the dimmer.`
-      : keypadView(r.id)?.imported_ha_control ? `This will replace native target #${result.baseline.target} with a dedicated Home Assistant target. Confirm, then tap On once.`
+      ? `Reviewed: ${choice.mode === 'native' ? `direct control of ${destName(choice.group)}` : 'Home Assistant control'}. This dimmer has no destination yet, so no tap was needed. Confirm now, then ${r.model === 81 ? `${wake}tap On once to test it` : 'test the dimmer'}.`
+      : choice.mode === 'native' ? `Reviewed: direct control of ${destName(choice.group)}${directLight ? ' (single light, experimental)' : ''}. Confirm now, then test the dimmer.`
+      : keypadView(r.id)?.imported_ha_control ? `This will replace native target #${result.baseline.target} with a dedicated Home Assistant target. Confirm, then tap On once if prompted.`
       : 'Reviewed: Home Assistant control. An HA automation is required; this change does not create one.';
   } catch (e) { r.preview = null; r.message = 'No change sent. ' + e.message; }
   finally { r.busy = false; if (dimmerControlReview === r) updateDimmerControlReview(); }
@@ -1453,21 +1405,30 @@ function dimmerControlDetails(d, v) {
   const setupPrompt = d.product_type === 91 ? accessorySetupPrompt(id) : '';
   const imported = v.imported_ha_control === true;
   const differentTarget = imported && current.configured && v.observed_target && v.observed_target.target !== current.group;
-  const status = current.state === 'needs_review' ? `<p>A control change is waiting for a test tap.</p>${opsFinishButton(current.transaction)}`
+  const removedName = current.group ? (current.direct_light ? `the light #${current.group}` : `group #${current.group}`) : 'its destination';
+  const status = current.state === 'needs_review' && current.reason === 'destination_removed'
+    ? `<p><strong>${current.direct_light ? 'The light' : 'The group'} this dimmer controlled was removed</strong></p><p>It still sends to ${esc(removedName)}, so tapping it now does nothing. Choose a new group or light below.</p>`
+    : current.state === 'needs_review' && current.reason !== 'pending' && !current.transaction ? '<p>The last control change needs review. Check the current target before changing it again.</p>'
+    : current.state === 'needs_review' ? `<p>A control change is waiting for a test tap. Open the saved operation and follow its instructions.</p>${opsFinishButton(current.transaction)}`
+    : current.configured && current.mode === 'native' && current.direct_light ? `<p><strong>Direct light control: ${esc(destName(current.group))}</strong> <span class="muted">(experimental)</span></p><p>On, Off and brightness control only this light, without Home Assistant or a group.</p>`
     : differentTarget ? `<p>The last accepted mode was Home Assistant. This dimmer just sent a command to target #${esc(v.observed_target.target)}.</p>`
     : current.configured && current.mode === 'native' ? `<p><strong>Direct group control: ${esc(gName(current.group))}</strong></p><p>On, Off and brightness control this group without Home Assistant.</p>`
     : current.configured && current.mode === 'ha' ? '<p><strong>Home Assistant control</strong></p><p>This dimmer sends events to its dedicated HA target. Its Home Assistant automation chooses the lights; MQTT and HA must be running.</p>'
     : imported ? '<p>This dimmer was imported from HALO Home. Switching to Home Assistant replaces its native lighting target.</p>'
     : '<p>No accepted control assignment is recorded yet.</p>';
   const fresh = !imported && !current.configured && current.state !== 'needs_review';
+  const otherSetup = fresh && (v.actions?.setup_native?.enabled || v.actions?.setup_ha?.enabled ||
+    !v.actions?.configure_control?.enabled) ? `<div class="row">${d.product_type === 91 ? `<button class="btn" onclick="openAccessoryNativeSetup(${id})" ${accessoryAllowed(id,'setup_native') ? '' : 'disabled'}>Set up direct control</button>` : ''}
+      <button class="btn" onclick="${d.product_type === 81 ? 'openAnyplaceSetup' : 'openAccessorySetup'}(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up Home Assistant control</button></div>` : '';
   return `<div class="sec"><h4>${d.product_type === 81 ? 'Anyplace dimmer' : 'Accessory Dimmer'} control</h4>${d.product_type === 91 ? `<div data-accessory-progress-host="${id}">${setupPrompt}</div>` : ''}${status}
-    ${fresh ? `<div class="row">${d.product_type === 91 ? `<button class="btn" onclick="openAccessoryNativeSetup(${id})" ${accessoryAllowed(id,'setup_native') ? '' : 'disabled'}>Set up direct group</button>` : ''}
-      <button class="btn" onclick="${d.product_type === 81 ? 'openAnyplaceSetup' : 'openAccessorySetup'}(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up Home Assistant control</button></div>` : ''}
-    ${imported && current.configured && !differentTarget ? '' : `<button class="btn primary" onclick="openDimmerControl(${id})" ${accessoryAllowed(id,'configure_control') ? '' : 'disabled'}>${imported ? 'Switch to Home Assistant only' : current.configured ? 'Change control mode or group' : dimmerNeverConfigured(id) ? 'Choose what it controls' : 'Choose control from observed input'}</button>`}
+    ${imported && current.configured && !differentTarget ? '' : `<button class="btn primary" onclick="openDimmerControl(${id})" ${accessoryAllowed(id,'configure_control') ? '' : 'disabled'}>${imported ? 'Switch to Home Assistant only' : current.configured ? 'Change control mode or group' : dimmerNeverConfigured(id) || current.reason === 'destination_removed' ? 'Choose what it controls' : 'Choose control from observed input'}</button>`}
+    ${fresh && otherSetup ? (v.actions?.configure_control?.enabled
+      ? `<details class="sec"><summary>Other setup options</summary>${otherSetup}</details>`
+      : otherSetup) : ''}
     ${v.actions?.configure_control?.enabled !== true ? `<p class="hint">${esc(ACCESSORY_REASONS[v.actions?.configure_control?.reason] || 'Control editing is not available for this controller yet.')}</p>` : ''}
     ${phase ? `<p role="status">${esc(phase)}</p>` : ''}
     ${request && !(request.pending && setupPrompt) ? `<p role="status">${esc(request.message)}</p>${setupFollowUp(request, current.state === 'needs_review')}` : ''}
-    <p class="hint">${imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
+    <p class="hint">${imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : d.product_type === 91 ? 'After a change, the bridge finishes when the dimmer confirms it, or when you tap On once if it doesn’t. Then test On, Off and dimming. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
 }
 
 function accessoryDetails(d, v) {
@@ -1477,7 +1438,7 @@ function accessoryDetails(d, v) {
   const reason = v.actions?.setup_ha?.reason, setupPrompt = accessorySetupPrompt(id);
   const mqtt = S.status.mqtt_enabled === true && S.status.mqtt_ready === true;
   return `<div class="sec"><h4>Accessory Dimmer control</h4><div data-accessory-progress-host="${id}">${setupPrompt}</div>
-    ${directConfigured ? `<p><strong>Direct group control: ${esc(gName(direct.target))}</strong></p><p>On, Off and brightness control this group without Home Assistant.</p>`
+    ${directConfigured ? `<p><strong>Direct ${direct.direct_light ? 'light' : 'group'} control: ${esc(destName(direct.target))}</strong></p><p>On, Off and brightness control this ${direct.direct_light ? 'light' : 'group'} without Home Assistant.</p>`
       : direct?.state === 'needs_review' ? `<p>Direct setup is waiting for a test tap.</p>${opsFinishButton(direct.transaction)}`
       : configured ? `<p><strong>Home Assistant target configured</strong></p><p>Target <span class="mono">${esc(v.accessory_ha.target)}</span> · ${v.accessory_ha.observed_in_session ? 'Matching input observed recently.' : 'Press the dimmer to check input after reconnect.'}</p>
       <p>Use this dimmer’s brightness event in a Home Assistant automation to control the lights. HA and MQTT must be running.</p>`
@@ -1485,7 +1446,7 @@ function accessoryDetails(d, v) {
       : `<button class="btn primary" onclick="openAccessorySetup(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up Home Assistant control</button>
       <p class="hint">${esc(!mqtt ? 'Connect MQTT in Settings before HA setup.' : ACCESSORY_REASONS[reason] || 'For a newly paired, factory-reset spare. You will need to press the dimmer during setup.')}</p>`}
     ${r && !(r.pending && setupPrompt) ? `<div role="status" aria-live="polite"><p>${esc(r.message)}</p>${setupFollowUp(r, direct?.state === 'needs_review' || v.accessory_ha?.state === 'needs_review')}</div>` : ''}
-    ${!configured && !directConfigured && direct?.state !== 'needs_review' ? `<div><p>Direct group control works even when HA is offline.</p><button class="btn" onclick="${v.actions?.setup_native?.enabled ? 'openAccessoryNativeSetup' : 'openAccessoryNative'}(${id})" ${accessoryAllowed(id,'setup_native') || accessoryAllowed(id,'assign_native_target') ? '' : 'disabled'}>Choose direct group</button><p class="hint">${esc(v.actions?.setup_native?.enabled ? 'Choose a group or light, then press On when prompted.' : ACCESSORY_REASONS[v.actions?.assign_native_target?.reason] || 'Direct setup is unavailable for this controller.')}</p></div>` : ''}
+    ${!configured && !directConfigured && direct?.state !== 'needs_review' ? `<div><p>Direct group control works even when HA is offline.</p><button class="btn" onclick="${v.actions?.setup_native?.enabled ? 'openAccessoryNativeSetup' : 'openAccessoryNative'}(${id})" ${accessoryAllowed(id,'setup_native') || accessoryAllowed(id,'assign_native_target') ? '' : 'disabled'}>Choose group or light</button><p class="hint">${esc(v.actions?.setup_native?.enabled ? 'Choose a group or light. Press On only if prompted.' : ACCESSORY_REASONS[v.actions?.assign_native_target?.reason] || 'Direct setup is unavailable for this controller.')}</p></div>` : ''}
     <p class="hint">On, Off and brightness describe observed input. Held dimming and restart behavior need a physical test. Stored assignment readback and clear are unavailable.</p></div>`;
 }
 
@@ -1531,7 +1492,7 @@ function anyplaceDetails(d, v) {
         ? 'Experimental Anyplace HA setup is not enabled on this bridge.' : ACCESSORY_REASONS[reason] || 'For a factory-reset spare freshly paired with this bridge. Physical qualification is still required.')}</p>`}
     ${phase ? `<p role="status" aria-live="polite"><strong>${esc(phase)}</strong></p>` : ''}
     ${!configured ? `<details><summary>Direct group control</summary><p>Changes the dimmer’s direct lighting group. This is separately gated and still requires physical testing.</p>
-      <button class="btn" onclick="openAccessoryNative(${d.avion_id})" ${accessoryAllowed(d.avion_id,'assign_native_target') ? '' : 'disabled'}>Choose direct group</button>
+      <button class="btn" onclick="openAccessoryNative(${d.avion_id})" ${accessoryAllowed(d.avion_id,'assign_native_target') ? '' : 'disabled'}>Choose group or light</button>
       <p class="hint">${esc(ACCESSORY_REASONS[v.actions?.assign_native_target?.reason] || 'Observe the current target, then review the group change.')}</p></details>` : ''}
     ${r ? `<div role="status" aria-live="polite"><p>${esc(r.message)}</p>${setupFollowUp(r, v.anyplace_ha?.state === 'needs_review')}</div>` : ''}
     <p class="hint">The original assignment is unknown. Stored assignment reads, clear and automatic restoration are unavailable.</p></div>`;
@@ -1591,7 +1552,7 @@ function openBatterySetup(id) {
   batteryReview = {id, instance:S.status.instance};
   modal(`<h3>Set up unused buttons for Home Assistant?</h3>
     <p>The bridge will read the complete keypad table and fill only unused buttons with dedicated HA targets. Existing direct-control and unknown assignments are preserved.</p>
-    <p>Close the HALO app. Keep the keypad nearby and follow each wake prompt below. Press the bottom Power/Off button only when asked; a 20-second cooldown can occur between wakes. Several wakes may be needed for each button.</p>
+    <p>Close the HALO app. Keep the keypad nearby and follow each wake prompt below. Press the bottom Power/Off button only when asked; a 20-second cooldown can occur between wakes. Allow two wakes to read the keypad, then three per unused button. Four unused buttons usually take 14 wakes. Missed replies can add more.</p>
     <p>Every write is attempted once and checked by reading the table back. If setup stops, review the recorded operation before continuing.</p>
     <div class="row"><button class="btn primary" onclick="confirmBatterySetup()">Start battery setup</button><button class="btn" onclick="closeModal()">Cancel</button></div>`);
 }
@@ -1639,7 +1600,7 @@ function batteryDetails(d, v) {
       : 'Individual button editing is separately controlled; after reading, use Home Assistant when the editor is enabled.')
     : ACCESSORY_REASONS[v.actions?.setup_ha?.reason] || 'Setup fills only unused buttons. Battery commissioning still needs physical testing.';
   return `<div class="sec"><h4>Battery keypad control</h4>
-    <p>Close the HALO app. Each read round or programming stage can require another wake. Press the bottom Power/Off button only when prompted.</p>
+    <p>Close the HALO app. Press the bottom Power/Off button only when prompted. Setup keeps existing button assignments.</p>
     ${!v.assignment_read_back && v.cached_mapping?.status === 'cached' ? `<p><strong>Using saved button mappings.</strong> HA buttons ${v.cached_mapping.slots.map(row => row.slot).join(', ')} can publish named events after a restart. These assignments have not been read in this connection.</p><p class="hint">Wake and read before editing. A button swap made outside this bridge may not be detected from presses alone. Inventory changes disable saved mappings until another successful read.</p>` : !v.assignment_read_back ? '<p>No usable saved button mapping. Wake and read assignments to enable named button events. Verified, bridge-owned HA button mappings can then be saved for future restarts.</p>' : ''}
     ${phase ? `<p role="status" aria-live="polite"><strong>${esc(phase)}</strong></p>` : ''}
     <button class="btn primary" onclick="openBatterySetup(${d.avion_id})" ${batterySetupAllowed(d.avion_id) ? '' : 'disabled'}>Set up unused buttons for HA</button>
@@ -1744,7 +1705,7 @@ function groupDrawer(g) {
       <div class="checklist">${ds.map(d => `<label style="cursor:pointer" onclick="openDrawer('device',${d.avion_id})">${glow(d, false)}${esc(d.name)}<span class="mono muted small" style="margin-left:auto">#${d.avion_id}</span></label>`).join('')}</div>`).join('') : '<p class="hint" style="margin:0">This group has no lights.</p>'}
       ${!g.protected && g.group_id !== 24566 ? `<div class="row"><button class="btn" onclick="openGroupMembers(${g.group_id},true)" ${groupWritable(g.group_id) ? '' : 'disabled'}>Add lights</button><button class="btn" onclick="openGroupMembers(${g.group_id},false)" ${groupWritable(g.group_id) && ms.length ? '' : 'disabled'}>Remove lights</button></div>` : ''}
       ${S.groupWorkflow?.programming_enabled ? '' : '<p class="hint">Membership programming and readback are disabled on this bridge. Creating a name does not program a group into the lights.</p>'}</div>${groupResultHtml(g.group_id)}
-    ${!g.protected && g.group_id !== 24566 && feat('group_metadata') ? `<div class="sec"><h4>Remove group</h4><p class="hint">${g.members.length ? 'Remove all lights from this group above, and wait for membership verification before removing the empty group.' : 'Remove this empty group from the bridge. Lights and controllers stay paired.'}</p><button class="btn danger" onclick="confirmRemoveGroup(${g.group_id})" ${groupRemovable(g.group_id) ? '' : 'disabled'}>Remove group…</button></div>` : ''}
+    ${!g.protected && g.group_id !== 24566 && feat('group_metadata') ? `<div class="sec"><h4>Remove group</h4><p class="hint">${esc(groupRemovalHint(g))}</p><button class="btn danger" onclick="confirmRemoveGroup(${g.group_id})" ${groupRemovable(g.group_id) ? '' : 'disabled'}>Remove group…</button></div>` : ''}
   </div>`;
 }
 
@@ -1810,36 +1771,98 @@ function groupResultHtml(id) {
     ${!blocked && remaining.length ? `<button class="btn primary" onclick="openGroupMembers(${id},${r.member},null,[${remaining.join(',')}])" ${groupWritable(id) ? '' : 'disabled'}>${r.member ? 'Add' : 'Remove'} the remaining ${remaining.length === 1 ? 'light' : remaining.length + ' lights'}</button>` : ''}</div>`;
 }
 let groupRemovalReview = null;
+// Controllers last seen or recorded sending to this group: keypad buttons and dimmers.
+function groupControllerRefs(id) {
+  return controllers().filter(d => { const v = keypadView(d.avion_id); return !!v && (
+    (v.slots || []).some(row => row.target === id) || v.control_configuration?.group === id ||
+    v.accessory_native?.target === id || v.observed_target?.target === id); }).sort(byName);
+}
+// Lights removed before the group itself: every one must support verified group setup (32 at most).
+function groupRemovalLights(id) {
+  const g = grp(id); if (!g) return null;
+  const eligible = new Set((S.groupWorkflow?.lights || []).filter(d => d.eligible).map(d => d.target));
+  return g.members.length <= 32 && g.members.every(t => eligible.has(t)) ? [...g.members] : null;
+}
 function groupRemovable(id) {
   const g = grp(id);
-  return feat('group_metadata') && managementFresh() && !groupBusy && !S.radio.label && !S.radio.queue.length &&
+  return !!(feat('group_metadata') && managementFresh() && !groupBusy && !S.radio.label && !S.radio.queue.length &&
     !S.status.pending_transactions && !Object.values(S.status.jobs || {}).some(j => j.state === 'running') &&
-    g && !g.protected && id !== 24566 && !g.members.length && !groupBlocked(id);
+    g && !g.protected && id !== 24566 && !groupBlocked(id) &&
+    (!g.members.length || groupRemovalLights(id) !== null && groupProgrammingReady()));
+}
+function groupRemovalHint(g) {
+  if (!g.members.length) return 'Remove this empty group from the bridge. Lights and controllers stay paired.';
+  if (groupRemovalLights(g.group_id) === null) return g.members.length > 32
+    ? 'This group has more than 32 lights. Remove some lights above first, then remove the group.'
+    : 'Some lights in this group do not support verified group setup. Remove the group’s lights above first.';
+  return 'Removes the group’s lights first, checking each one, then the group. Lights and controllers stay paired.';
 }
 function confirmRemoveGroup(id) {
   if (!groupRemovable(id)) return;
-  groupRemovalReview = {id, revision:S.revision, instance:S.status.instance, attempted:false};
-  modal(`<h3>Remove ${esc(grp(id).name)}?</h3><p>This removes the empty group from the bridge. No lights or controllers are reset, and no radio commands are sent.</p><p class="hint">Reassign any wall controls that still target this group. Its group number is kept reserved and will not be reused.</p><p id="groupFormStatus" role="status"></p><div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button id="removeGroupSubmit" class="btn danger" onclick="removeEmptyGroup()">Remove group</button></div>`);
+  const g = grp(id), targets = groupRemovalLights(id), refs = groupControllerRefs(id);
+  groupRemovalReview = {id, revision:S.revision, instance:S.status.instance, attempted:false, targets};
+  const names = targets.map(t => esc(dev(t)?.name || '#' + t)).join(', ');
+  modal(`<h3>Remove ${esc(g.name)}?</h3>
+    ${targets.length ? `<p>First the bridge removes ${targets.length === 1 ? 'its light' : `its ${targets.length} lights`} from the group and checks each one: ${names}. Then it removes the empty group.</p><p>If any light is not confirmed, it stops and keeps the group. Nothing is sent again automatically.</p>` : ''}
+    <p>This removes the ${targets.length ? '' : 'empty '}group from the bridge. No lights or controllers are reset${targets.length ? '' : ', and no radio commands are sent'}.</p>
+    ${refs.length ? `<p><strong>Still pointed at this group:</strong> ${refs.map(d => esc(d.name)).join(', ')}. They will do nothing until you choose a new group or light for them.</p>` : ''}
+    <p class="hint">In Controllers, choose a new destination for each affected wall control. Its group number is kept reserved and will not be reused.</p>
+    <p id="groupFormStatus" role="status"></p><div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button id="removeGroupSubmit" class="btn danger" onclick="removeGroup()">${targets.length ? 'Remove lights and group' : 'Remove group'}</button></div>`);
 }
-async function removeEmptyGroup() {
+async function removeGroup() {
   const review = groupRemovalReview;
   if (!review || review.attempted || !groupRemovable(review.id)) return;
-  if (review.revision !== S.revision || review.instance !== S.status.instance)
+  if (review.revision !== S.revision || review.instance !== S.status.instance ||
+      JSON.stringify(groupRemovalLights(review.id)) !== JSON.stringify(review.targets))
     return toast('Status or inventory changed. Close this dialog and review the group again.');
   review.attempted = true; groupBusy = true; $('#removeGroupSubmit').disabled = true;
-  let saved = false;
+  const status = text => { const node = $('#groupFormStatus'); if (node) node.textContent = text; };
+  let saved = false, stopped = null, revision = review.revision;
   try {
-    const result = await api('/api/metadata', {operation:'forget_empty_group', revision:review.revision, target:review.id});
-    saved = true; S.revision = result.revision;
+    if (review.targets.length) {
+      // One membership request, never retried. The bridge reads each light back and stops on uncertainty.
+      status('Removing the lights from the group. Do not repeat this request.');
+      groupOutcomes.set(review.id, {blocked:true, known:false, at:Date.now(), member:false, message:'Removing lights before removing the group. Do not repeat this request.'});
+      try {
+        const result = await api('/api/rooms/membership', {targets:review.targets, group:review.id, member:false});
+        const verified = result.physical_memberships_verified === true;
+        groupOutcomes.set(review.id, {...result, member:false, known:true, at:Date.now(), blocked:!verified,
+          message:verified ? result.message : 'Not every light was confirmed removed, so the group was kept. ' + (result.message || '') + ' Review it before another change. Nothing will be retried automatically.'});
+        if (!verified) stopped = groupOutcomes.get(review.id).message;
+      } catch (e) {
+        const known = !!e.status && e.status < 500;
+        stopped = operationNotStarted(e.details) ? 'Nothing was changed. ' + e.message + ' The group was kept.'
+          : 'Removing the lights was not confirmed. ' + e.message + ' The group was kept. Review Operations before another change. Nothing will be retried automatically.';
+        groupOutcomes.set(review.id, operationNotStarted(e.details) ? {blocked:false, message:stopped}
+          : {blocked:true, known, at:Date.now(), transaction:e.details?.transaction, message:stopped});
+      }
+      if (!stopped) {
+        try { await refreshSnapshot(true); }
+        catch (e) { stopped = 'The lights were removed, but the view could not refresh. Reload, then remove the empty group.'; }
+      }
+      if (!stopped) {
+        if (grp(review.id)?.members.length) stopped = 'The lights were removed, but the group still lists lights, so it was kept. Review it before another change.';
+        else { revision = S.revision; status('Lights removed. Removing the empty group…'); }
+      }
+      if (stopped) {
+        groupOutcomes.set(review.id, {...(groupOutcomes.get(review.id) || {}), message:stopped});
+        try { await refreshSnapshot(true); } catch (e) { /* the outcome above already says to review */ }
+        closeModal(); openDrawer('group', review.id); toast(stopped); renderSoon();
+        return;
+      }
+    }
+    const result = await api('/api/metadata', {operation:'forget_empty_group', revision, target:review.id});
+    saved = true; S.revision = result.revision; groupOutcomes.delete(review.id);
     await refreshSnapshot(true);
-    closeModal(); closeDrawer(); toast('Empty group removed. Lights and controllers stay paired.');
+    closeModal(); closeDrawer();
+    toast(review.targets.length ? 'Lights removed and group deleted. Lights and controllers stay paired.' : 'Empty group removed. Lights and controllers stay paired.');
   } catch (e) {
     const refused = !saved && [400,401,403,409,501].includes(e.status);
     const message = saved ? 'Group removed, but the view could not refresh. Reload to see the current groups.'
-      : refused ? 'Group removal not started. ' + e.message
+      : refused ? (review.targets.length ? 'The lights were removed, but the group was not. ' : 'Group removal not started. ') + e.message
       : 'Removal outcome unknown. Reload the group list before another change. Nothing will be retried automatically.';
     if (!refused) groupOutcomes.set(review.id, {blocked:true, known:false, at:Date.now(), message});
-    if ($('#groupFormStatus')) $('#groupFormStatus').textContent = message;
+    status(message);
   } finally { groupBusy = false; }
 }
 function openCreateGroup(room = null) {
@@ -2807,6 +2830,48 @@ function openMqttSettings() {
     section.querySelector('summary').focus();
   }
 }
+function bridgeDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  if (h >= 24) return Math.floor(h / 24) + ' d ' + (h % 24) + ' h';
+  if (h) return h + ' h ' + (m % 60) + ' min';
+  return m ? m + ' min ' + (s % 60) + ' s' : s + ' s';
+}
+function viewDiagnostics() {
+  const st = S.status || {}, link = st.relay_health || {}, mqtt = st.mqtt_metrics || {};
+  const counts = mqtt.counters || {}, past = link.history || [];
+  const relayName = address => relayRows().find(row => row.address === address)?.name || address || 'Unknown relay';
+  const row = (label, value) => `<dt>${label}</dt><dd>${esc(String(value))}</dd>`;
+  const changes = {silent:'Stopped responding', error:'Connection error', disconnected:'Disconnected'};
+  const current = st.mesh_ready ? relayName(link.watching) : 'Disconnected';
+  return `<div class="view-head"><div><h2>Diagnostics</h2><div class="sub">Since the bridge started · updates automatically</div></div>
+    <button class="btn" onclick="go('settings')">Back to Settings</button></div>
+    <div class="cards">
+      <div class="card"><h3>Connections</h3><dl class="kv">
+        ${row('Bridge uptime', bridgeDuration(link.uptime_ms))}
+        ${row('Current relay', current)}
+        ${row('Bluetooth connected', st.mesh_ready ? bridgeDuration(link.connected_ms) : 'Offline')}
+        ${row('Last traffic', st.mesh_ready && link.frames !== 0 && Number.isFinite(link.quiet_for_ms) ? agoLabel(link.quiet_for_ms) : '—')}
+        ${row('MQTT connected', !st.mqtt_enabled ? 'Disabled' : st.mqtt_ready ? bridgeDuration(mqtt.connected_ms) : 'Offline')}
+        ${row('Commands held', mqtt.held_commands ?? 0)}</dl>
+        ${st.pending_transactions ? `<p>${Number(st.pending_transactions)} unfinished. Check these before making another change.</p>${opsReviewButton()}` : ''}</div>
+      <div class="card"><h3>Communication issues</h3><dl class="kv">
+        ${row('Bluetooth errors', link.failures ?? 0)}
+        ${row('Silent relay switches', link.silent_switches ?? 0)}
+        ${row('Dropped radio messages', st.transport_dropped ?? 0)}
+        ${row('Failed MQTT commands', counts.command_failed ?? 0)}
+        ${row('Expired MQTT commands', (counts.expired_command || 0) + (counts.held_command_expired || 0))}
+        ${row('Dropped on broker change', counts.broker_commands_dropped ?? 0)}</dl>
+        ${st.last_error ? `<p class="hint">Last bridge error · ${esc(st.last_error)}</p>` : ''}
+        <p class="hint">A quiet mesh can be normal. The bridge changes relays if repeated checks go unanswered.</p></div>
+      <div class="card"><h3>Relay history</h3>
+        ${past.length ? `<p>Last 12 completed connections, newest first</p><ul class="feed">${past.map(h => `<li>
+          <time>${esc(new Date(h.ended_at * 1000).toLocaleTimeString())}</time><span class="ic">${I.gear}</span>
+          <div><b>${esc(relayName(h.address))}</b><div class="small muted">${esc(changes[h.reason] || 'Disconnected')} · ${bridgeDuration(h.duration_ms)} · ${Number(h.frames)} messages received</div></div></li>`).join('')}</ul>` :
+          '<p class="muted">No completed relay connections since startup.</p>'}</div>
+      ${commandTimingCard()}
+    </div>`;
+}
 function viewSettings() {
   const h = S.health || {}, f = S.caps.features || {};
   return `<div class="view-head"><div><h2>Settings</h2></div></div>
@@ -2820,6 +2885,8 @@ function viewSettings() {
      <dt>Publication cleanup</dt><dd class="mono">${(S.status || {}).publication_pending ?? 0}</dd>
      <dt>Messages received</dt><dd class="mono">${S.rx.toLocaleString()}</dd></dl></div>
    ${opsSettingsCards()}
+   <div class="card"><h3>Diagnostics</h3><p>Check uptime, relay history, communication errors and light response times.</p>
+     <button class="btn" onclick="go('diagnostics')">Open diagnostics</button></div>
    ${typeof BridgeSettings !== 'undefined' ? BridgeSettings.html() : ''}
    ${f.all_lights ? `<div class="card"><h3>All lights</h3><p>Sends one command to every light on the mesh.</p><div class="row"><button class="btn" onclick="allLights(true)">Turn everything on…</button><button class="btn" onclick="allLights(false)">Turn everything off…</button></div></div>` : ''}
    ${commandTimingCard()}
@@ -2832,7 +2899,7 @@ const NAV = [['home', 'Home', I.home], ['devices', 'Devices', I.list], ['groups'
 function renderNav() {
   const n = attentionItems().length;
   $('#navItems').innerHTML = NAV.filter(([id]) => (id !== 'add' || feat('pair_lights')) && (id !== 'scenes' || feat('scenes'))).map(([id, label, ic]) =>
-    `<button aria-current="${S.view === id || (id === 'settings' && S.view === 'operations')}" onclick="go('${id}')">${ic}<span>${label}</span>${id === 'home' && n ? `<span class="badge warn">${n}</span>` : ''}</button>`).join('');
+    `<button aria-current="${S.view === id || (id === 'settings' && ['operations','diagnostics'].includes(S.view))}" onclick="go('${id}')">${ic}<span>${label}</span>${id === 'home' && n ? `<span class="badge warn">${n}</span>` : ''}</button>`).join('');
   const h = S.health;
   $('#healthBox').innerHTML = `<div class="row"><span><span class="dot ${S.ble === 4 ? '' : S.ble === 5 ? 'bad' : 'warn'}"></span>Bluetooth</span><span class="muted">${BLE_NAMES[S.ble] || '?'}</span></div>
     <div class="row"><span><span class="dot ${h && h.mqtt_connected ? '' : 'warn'}"></span>MQTT broker</span><span class="muted">${h ? (h.mqtt_enabled ? (h.mqtt_connected ? 'Connected' : 'Offline') : 'Off') : '…'}</span></div>
@@ -2854,7 +2921,7 @@ function renderMain(keepFocus, preserveText = false) {
   const viewKey = S.view === 'add' ? 'add:'+S.wiz?.step : S.view, same = m.dataset.view === viewKey;
   if (same && (composingField?.isConnected && m.contains(composingField) || preserveText && id && textEntry(ae) && S.view === 'add' && !S.wiz?.saving)) return;
   const next = document.createElement('div');
-  next.innerHTML = {home: viewHome, devices: viewDevices, groups: viewGroups, scenes: viewScenes, controllers: () => viewDevices(true), add: viewAdd, activity: viewActivity, settings: viewSettings, operations: viewOperations}[S.view]();
+  next.innerHTML = {home: viewHome, devices: viewDevices, groups: viewGroups, scenes: viewScenes, controllers: () => viewDevices(true), add: viewAdd, activity: viewActivity, settings: viewSettings, diagnostics: viewDiagnostics, operations: viewOperations}[S.view]();
   const mount = same && S.view === 'settings' && m.querySelector('#bridgeSettingsMount');
   const toolbar = same && ['devices','controllers'].includes(S.view) && m.querySelector('.toolbar');
   if (mount) {
@@ -3038,7 +3105,10 @@ function applySnapshot(d) {
   S.synced = true;
   // The stream repeats the whole snapshot every second. Re-render only when something shown changed,
   // so open menus, focus and clicks are not interrupted.
-  const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending, S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
+  const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending,
+    S.view === 'diagnostics' ? [Math.floor((st.relay_health?.uptime_ms || 0)/8000), st.relay_health?.connections,
+      st.relay_health?.failures, st.mqtt_metrics?.counters, st.transport_dropped, st.command_timings?.recent?.map(t => [t.id,t.status])] : null,
+    S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
   if (sig !== lastSig) { lastSig = sig; renderSoon(); }
 }
 let lastSig = '', lastCapabilityInstance = null, waitingSnapshot = null;

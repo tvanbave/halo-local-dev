@@ -9,6 +9,7 @@ from .bridge import Bridge, LIGHTS, load_devices
 from .association import uuid_hash
 from .protocol import integer, ping_command, ping_match
 from .identity import advertised_identity, paired_identity, ping_token
+from .keypad_ownership import stored_tables
 from .errors import OperationNotStarted
 from .cloud_provenance import device_source, retain_cloud_devices
 
@@ -92,32 +93,72 @@ class Lifecycle:
             raise ValueError('Imported product identity changed')
         return {'identity_source':'cloud_import','cloud_source':source}, device
 
+    def _retained_controller_targets(self, inventory, bindings):
+        """Discount stale dimmer dependencies without erasing reservations or history."""
+        # Dimmer configuration itself uses reload_inventory from this module.
+        from .dimmer_control import SCHEMA, dimmer_control_status, imported_dimmer_source
+
+        r = self.runtime
+        journals = r.store.journals()
+        sources = r.store.get('target_sources', {})
+        retained = {(source, int(destination)) for destination, owners in sources.items()
+                    if str(destination).isdigit() for source in owners}
+        history, edits = {}, {}
+        for journal in journals:
+            if journal['status'] != 'verified' or journal['kind'] not in ('accessory_native_setup', 'dimmer_edit'):
+                continue
+            source, detail = journal['target'], journal['detail']
+            destination = detail.get('reservation', {}).get('group_id')
+            if type(destination) is int:
+                retained.add((source, destination))
+                history.setdefault(source, set()).add(destination)
+            if journal['kind'] == 'dimmer_edit' and detail.get('control_schema') == SCHEMA:
+                edits[source] = journal['id']
+                # The original group may only be in the all-time observation log.
+                before = detail.get('before', {}).get('target')
+                if type(before) is int:
+                    history.setdefault(source, set()).add(before)
+
+        retired = r.store.get('retired_addresses', [])
+        lights = {d['device_id'] for d in inventory['devices']
+                  if d['product_id'] in LIGHTS and d['device_id'] not in retired}
+        for device in inventory['devices']:
+            source, product = device['device_id'], device['product_id']
+            if source not in edits or product not in (81, 91):
+                continue
+            status = dimmer_control_status(source, product, journals, inventory['groups'],
+                retired_claims=r.store.get('retired_claims', []), retired_addresses=retired,
+                target_sources=sources, bindings=bindings, lights=lights,
+                cloud_source=imported_dimmer_source(r.store, source, product, journals))
+            # A verified flag alone is insufficient. Keep every dependency if the
+            # current assignment is incomplete, ambiguous or contradicted by a tap.
+            observed = r.native_observations.get(source)
+            if (not status['configured'] or status['transaction'] != edits[source]
+                    or observed and observed[0].get('target') != status['group']):
+                continue
+            for previous in history[source]:
+                if previous != status['group']:
+                    retained.discard((source, previous))
+        return retained
+
     def _removal_dependencies(self, target):
         r = self.runtime
         inventory = r.store.inventory()
         known = {d['device_id'] for d in inventory['devices']}
-        references = set()
+        bindings = stored_tables(r.store)
+        references = {(source, destination) for source, destination in self._retained_controller_targets(inventory, bindings)
+                      if source in known and source != target}
         # Retained tables remain useful dependency evidence after a reconnect has
         # invalidated their current-session verification. Never use them as proof
         # of an assignment's absence.
-        for source, raw in r.store.db.execute('SELECT target,snapshot FROM bindings'):
+        for source, table in bindings.items():
             if source in known and source != target:
-                for row in json.loads(raw).get('slots', []):
+                for row in table.get('slots', []):
                     if type(row.get('target')) is int and row['target'] != 65535:
                         references.add((source, row['target']))
         for source, (event, _) in r.native_observations.items():
             if source in known and source != target and type(event.get('target')) is int:
                 references.add((source, event['target']))
-        for destination, sources in r.store.get('target_sources', {}).items():
-            if str(destination).isdigit():
-                references.update((source, int(destination)) for source in sources
-                                  if source in known and source != target)
-        for journal in r.store.journals():
-            if (journal['kind'] in ('accessory_native_setup', 'dimmer_edit') and journal['status'] == 'verified'
-                    and journal['target'] in known and journal['target'] != target):
-                destination = journal['detail'].get('reservation', {}).get('group_id')
-                if type(destination) is int:
-                    references.add((journal['target'], destination))
         memberships = [copy.deepcopy(g) for g in inventory['groups'] if target in g['members']]
         destinations = {target} | {g['group_id'] for g in memberships}
         dependencies = [{'controller': source, 'destination': destination,

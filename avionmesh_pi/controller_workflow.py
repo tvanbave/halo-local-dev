@@ -5,10 +5,11 @@ No transport, storage writes, recovery dispatch, or automatic write retries occu
 """
 from .keypad import snapshot
 from .keypad_ownership import owned_assignments, owned_targets, stored_tables
-from .dimmer_control import dimmer_control_status, dimmer_identity, imported_dimmer_source
+from .dimmer_control import (dimmer_control_status, dimmer_identity, imported_dimmer_source, is_light_destination,
+                             confirmed_dimmer_assignment)
+from .bridge import LIGHTS
 from .anyplace import cancelled_setups_allow_new
 from .accessory import fresh_native_claim, never_sent
-from .protocol import Packet, decode_controller
 
 MODELS = {127: 'Wired Scene Keypad', 126: 'Battery Scene Keypad',
           91: 'Accessory Dimmer', 81: 'Anyplace Dimmer'}
@@ -50,8 +51,12 @@ def accessory_ha_status(target, journals, groups, retired_claims, observed):
     return result
 
 
-def accessory_native_status(target, journals, groups, retired_claims, observed, *, retired_addresses=()):
-    """Describe exact retained behavior evidence, not a stored assignment read."""
+def accessory_native_status(target, journals, groups, retired_claims, observed, *, retired_addresses=(),
+                            lights=None):
+    """Describe exact retained behavior evidence, not a stored assignment read.
+
+    A direct light destination counts only while its address is in ``lights``.
+    """
     setups = [j for j in journals if j['kind'] == 'accessory_native_setup' and j['target'] == target
               and not never_sent(j)]
     result = {'state':'not_configured', 'target':None, 'transaction':None,
@@ -65,34 +70,37 @@ def accessory_native_status(target, journals, groups, retired_claims, observed, 
     detail = setup.get('detail', {})
     reservation = detail.get('reservation', {})
     group = reservation.get('group_id')
-    evidence = detail.get('observed', {})
+    acknowledged = 'observed' not in detail and isinstance(detail.get('acknowledged'), dict)
+    evidence = detail.get('acknowledged' if acknowledged else 'observed', {})
     sequence = evidence.get('sequence')
     baseline = detail.get('baseline', {}).get('sequence')
     try:
         claim = fresh_native_claim(target, journals, retired_claims, retired_addresses, receipt=setup)
-        payload = bytes.fromhex(evidence.get('payload', ''))
     except (ValueError, TypeError):
         return result
-    destinations = [g for g in groups if g.get('group_id') == group]
+    direct = is_light_destination(reservation)
+    destinations = ([reservation] if direct and group in (lights or ()) else
+                    [] if direct else [g for g in groups if g.get('group_id') == group])
     if (not isinstance(setup.get('id'), str) or not setup['id']
             or detail.get('mode') != 'native' or detail.get('product_id') != 91
             or detail.get('assignment_attempted') is not True
             or detail.get('assignment_read_back') is not False
             or claim['id'] != detail.get('claim') or claim != detail.get('claim_receipt')
-            or type(group) is not int or not 256 <= group <= 24575
+            or type(group) is not int or not (256 <= group <= 24575 or direct)
             or reservation.get('protected') is not False or not reservation.get('members')
             or len(destinations) != 1 or destinations[0].get('protected') is not False
             or type(sequence) is not int or not 0 <= sequence < 0x1000000
             or type(baseline) is not int or not 0 <= baseline < 0x1000000
             or not 0 < ((sequence-baseline) & 0xffffff) < 0x800000):
         return result
-    event = decode_controller(Packet(sequence, target, 0x8000, 115, payload), 91)
-    if not event or 'brightness' not in event or event.get('target') != group:
+    if not confirmed_dimmer_assignment(detail, target, 91, group):
         return result
     # Ordinary group names, membership and exposure may legitimately change after
     # setup. The retained target and association identity must still be intact.
     result.update(state='configured', target=group, transaction=setup['id'],
                   observed_in_session=bool(observed and observed['target'] == group))
+    if direct:
+        result['direct_light'] = True
     return result
 
 
@@ -160,13 +168,16 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                         local_baseline=False, native_observation=None, now=0,
                         mqtt_enabled=False, mqtt_ready=False, retired_claims=(), retired_addresses=(),
                         groups=(), last_event=None, owned_ha=None, target_sources=None, known_targets=(),
-                        dimmer_token=0, bindings=None, cached_mapping=None, cloud_source=None):
+                        dimmer_token=0, bindings=None, cached_mapping=None, cloud_source=None,
+                        lights=None):
     """Return safe UI data for one inventory device, or None for a non-controller.
 
     ``table`` must come from the live router, not persisted bindings. Native observation
     is the runtime's (event, monotonic milliseconds) tuple. No receipt proves physical
     model qualification. Action ``enabled`` only means this presentation preflight passes.
+    ``lights`` holds current unretired light addresses (direct Accessory destinations).
     """
+    lights = frozenset(lights or ())
     model, target = device['product_id'], device['device_id']
     if model not in MODELS:
         return None
@@ -222,7 +233,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
             fresh_native_claim(target, journals, retired_claims, retired_addresses)
         except ValueError:
             native_setup_reason = 'fresh_retained_claim_required'
-    if native_setup_reason is None and not any(g.get('protected') is False and g.get('members')
+    if native_setup_reason is None and not lights and not any(g.get('protected') is False and g.get('members')
             and type(g.get('group_id')) is int and 256 <= g['group_id'] <= 24575 for g in groups):
         native_setup_reason = 'ordinary_destination_required'
     action('setup_native', native_setup_reason is None, native_setup_reason)
@@ -233,7 +244,8 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
         age = now - when
         generation = event.get('target_generation', 0)
         if (0 <= age <= 15000 and type(event.get('target')) is int
-                and (256 <= event['target'] <= 24575 or cloud_source and 32896 <= event['target'] <= 65407)
+                and (256 <= event['target'] <= 24575 or cloud_source and 32896 <= event['target'] <= 65407
+                     or model == 91 and event['target'] in lights)
                 and type(generation) is int and generation >= 0):
             observed = {'target': event['target'], 'age_ms': age, 'valid_for_ms': 15000 - age,
                         'baseline': {'target': event['target'], 'observed_ms': when,
@@ -247,6 +259,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
         else 'protected_native_source' if any(g.get('protected') and g.get('group_id') == observed['target'] for g in groups)
         else 'ordinary_destination_required' if not any(not g.get('protected') and type(g.get('group_id')) is int
             and 256 <= g['group_id'] <= 24575 and g['group_id'] != observed['target'] for g in groups)
+            and not (model == 91 and lights - {observed['target']})
         else None)
     action('assign_native_target', native_reason is None, native_reason)
     action('clear_native_assignment', False, 'assignment_clear_unsupported')
@@ -254,7 +267,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
     if model in (81, 91):
         control_configuration = dimmer_control_status(target, model, journals, groups,
             retired_claims=retired_claims, retired_addresses=retired_addresses,
-            target_sources=target_sources, bindings=bindings, cloud_source=cloud_source)
+            target_sources=target_sources, bindings=bindings, cloud_source=cloud_source, lights=lights)
         configure_reason = ('model_editor_disabled' if caps.get(native_flag) is not True else
                             'authoritative_inventory_required' if caps.get('inventory_complete') is not True else None)
         if configure_reason is None:
@@ -376,7 +389,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                                             target_sources=target_sources, known_targets=known_targets,
                                             dimmer_token=dimmer_token) if model == 81 else None,
             'accessory_native': accessory_native_status(target, journals, groups, retired_claims, observed,
-                retired_addresses=retired_addresses) if model == 91 else None,
+                retired_addresses=retired_addresses, lights=lights) if model == 91 else None,
             'qualification': 'not_established_by_this_view', 'actions': actions, 'notes': notes,
             'editor_available': editor_available,
             'assignment_evidence': 'verified_current_session_table' if current else 'cached_table' if cached_mapping and cached_mapping.get('status') == 'cached' else 'unknown',
@@ -396,8 +409,11 @@ def controller_workflows(runtime, *, read_only=False):
     router = runtime.core.controllers
     result = []
     inventory = runtime.store.inventory()
+    retired = set(runtime.store.get('retired_addresses', []))
+    lights = {d['device_id'] for d in inventory['devices']
+              if d['product_id'] in LIGHTS and d['device_id'] not in retired}
     for device in inventory['devices']:
-        view = controller_workflow(device, capabilities=runtime.capabilities,
+        view = controller_workflow(device, capabilities=runtime.capabilities, lights=lights,
             cloud_source=imported_dimmer_source(runtime.store, device['device_id'], device['product_id'], journals),
             mesh_ready=runtime.mesh_ready, busy=runtime.controller_actions_busy,
             preview=read_only or getattr(runtime, 'preview_only', False),

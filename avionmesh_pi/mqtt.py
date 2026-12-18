@@ -58,6 +58,20 @@ class QueuedCommand(NamedTuple):
     epoch: int
     values: dict
     field_times: dict
+    released: int | None = None
+
+    def fresh_fields(self, now, lifetime):
+        # Reconnection grants time to acquire the radio, but can never reset the
+        # age of an adjustment, even if the link drops again before dispatch.
+        if self.released is None:
+            return {k: ts for k, ts in self.field_times.items() if 0 <= now - ts <= lifetime}
+        return {k: ts for k, ts in self.field_times.items()
+                if 0 <= now - ts <= HELD_COMMAND_MS and 0 <= now - max(ts, self.released) <= lifetime}
+
+
+class HeldCommand(NamedTuple):
+    field_times: dict
+    values: dict
 
 
 class _CommandNotStarted(RuntimeError):
@@ -129,15 +143,22 @@ class MqttService:
         self.client_factory = client_factory
         self.outbox = Outbox(runtime.clock, capacity=65536,event_capacity=256, timings=runtime.command_timings)
         self.commands = OrderedDict()
-        self.held = OrderedDict()  # target -> (received_ms, values) while the link reconnects
+        self.held = OrderedDict()  # target -> HeldCommand while the link reconnects
         self.broker_epoch = 0
+        self.connected_since = None
         self.scene_cleanup_acks = {}
         self.command_wake = asyncio.Event()
         self.counts = Counter()
         runtime.session_observers.append(self.invalidate_session)
-        runtime.mqtt_metrics=lambda:{'counters':dict(self.counts),'outbox':dict(self.outbox.counts),
-            'queued_commands':len(self.commands),'queued_states':len(self.outbox.states),
-            'queued_events':len(self.outbox.events),'held_commands':len(self.held)}
+        runtime.mqtt_metrics = self.metrics
+
+    def metrics(self):
+        connected_ms = None
+        if self.connected_since is not None and self.runtime.mqtt_ready:
+            connected_ms = max(0, self.runtime.clock() - self.connected_since)
+        return {'connected_ms': connected_ms, 'counters': dict(self.counts), 'outbox': dict(self.outbox.counts),
+                'queued_commands': len(self.commands), 'queued_states': len(self.outbox.states),
+                'queued_events': len(self.outbox.events), 'held_commands': len(self.held)}
 
     def _holding(self):
         active = getattr(self.runtime, 'availability_hold_active', None)
@@ -148,11 +169,16 @@ class MqttService:
         if not runtime.mesh_ready and runtime.mqtt_ready and self._holding():
             # Dispatch removes a command from the queue before its first setter, so
             # everything still queued here was never sent and is safe to send later.
+            now = runtime.clock()
             for target, intent in self.commands.items():
                 if isinstance(target, tuple):
                     self.counts['session_commands_dropped'] += 1
                 else:
-                    self._hold(target, intent.values, intent.received)
+                    fresh = intent.fresh_fields(now, COMMAND_LIFETIME_MS)
+                    if fresh:
+                        self._hold(target, {k: intent.values[k] for k in fresh}, fresh)
+                    else:
+                        self.counts['expired_command'] += 1
         else:
             self.counts['session_commands_dropped']+=len(self.commands)
         self.commands.clear();self.command_wake.clear()
@@ -161,30 +187,35 @@ class MqttService:
         if runtime.mesh_ready and runtime.mqtt_ready and self.held:
             self._release_held()
 
-    def _hold(self, target, values, received):
+    def _hold(self, target, values, field_times):
         previous = self.held.get(target)
         if previous is None and len(self.held) >= MAX_HELD_COMMANDS:
             self.counts['command_overflow'] += 1
             return
-        merged = merge_light_values(None if previous is None else previous[1], values)
-        self.held[target] = (max(received, previous[0]) if previous else received, merged)
+        merged = merge_light_values(previous.values if previous else None, values)
+        times = {**(previous.field_times if previous else {}), **field_times}
+        self.held[target] = HeldCommand({k: times[k] for k in merged}, merged)
         self.held.move_to_end(target)
 
     def _release_held(self):
         """Queue held commands for the new session; each gets a fresh admission window."""
         now = self.runtime.clock()
         held, self.held = self.held, OrderedDict()
-        for target, (received, values) in held.items():
-            if not 0 <= now - received <= HELD_COMMAND_MS:
+        for target, (field_times, values) in held.items():
+            fresh = {k: ts for k, ts in field_times.items() if 0 <= now - ts <= HELD_COMMAND_MS}
+            if len(fresh) != len(field_times):
+                self.counts['held_fields_expired'] += len(field_times) - len(fresh)
+            if not fresh:
                 self.counts['held_command_expired'] += 1
                 continue
             self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch,
-                                                  dict(values), dict.fromkeys(values, now))
+                                                  {k: values[k] for k in fresh}, fresh, released=now)
             self.counts['held_command_released'] += 1
         if self.commands:
             self.command_wake.set()
 
     def _connection(self, ready):
+        self.connected_since = self.runtime.clock() if ready else None
         self.scene_cleanup_acks.clear()
         if ready or self.runtime.mqtt_ready:
             self.broker_epoch += 1
@@ -250,7 +281,7 @@ class MqttService:
             if ignored_transition:
                 self.counts['transition_ignored'] += 1
             if holding:
-                self._hold(target, values, self.runtime.clock())
+                self._hold(target, values, dict.fromkeys(values, self.runtime.clock()))
                 self.counts['held_command'] += 1
                 return
         if target not in self.commands and len(self.commands) >= 128:
@@ -258,20 +289,18 @@ class MqttService:
             return
         now = self.runtime.clock()
         field_times = dict.fromkeys(values, now)
+        released = None
         previous = self.commands.get(target)
         if previous is not None:
             self.counts['coalesced_command'] += 1
-            if (not scene_command and previous.generation == self.runtime.generation and previous.epoch == self.broker_epoch
-                    and values.get('state') != 'OFF' and values.get('brightness') != 0):
-                # Power and level describe one adjustment. Colour is independent.
-                replaced = set(values)
-                if 'state' in values or 'brightness' in values:
-                    replaced.update(('state', 'brightness'))
-                for field, when in previous.field_times.items():
-                    if field not in replaced and 0 <= now - when <= COMMAND_LIFETIME_MS:
-                        values[field] = previous.values[field]
-                        field_times[field] = when
-        self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch, values, field_times)
+            if not scene_command and previous.generation == self.runtime.generation and previous.epoch == self.broker_epoch:
+                fresh = previous.fresh_fields(now, COMMAND_LIFETIME_MS)
+                values = merge_light_values({k: previous.values[k] for k in fresh}, values)
+                for field in values.keys() - field_times.keys():
+                    field_times[field] = fresh[field]
+                    released = previous.released
+        self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch,
+                                               values, field_times, released)
         self.command_wake.set()
 
     def _command_lifetime(self, target):
@@ -291,7 +320,7 @@ class MqttService:
             raise _CommandNotStarted('superseded_command')
         # An unrelated fresh update cannot extend the lifetime of an older field.
         now = self.runtime.clock()
-        fresh = {k: ts for k, ts in intent.field_times.items() if 0 <= now - ts <= self._command_lifetime(target)}
+        fresh = intent.fresh_fields(now, self._command_lifetime(target))
         if len(fresh) != len(intent.field_times):
             if not fresh:
                 raise _CommandNotStarted('expired_command')

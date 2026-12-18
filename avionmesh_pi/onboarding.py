@@ -213,12 +213,11 @@ class KeypadOnboarding:
             for slot in d['planned']:
                 if slot in d['verified']:
                     continue
-                # Battery support remains separately gated: each table round
-                # admits a fresh wake, and the selected slot is reread just before TX.
-                if battery:
-                    fresh_table = await self.keypad.verified_rounds(target, True)
-                    if fresh_table != working:
-                        raise ValueError('Table changed before next wake stage')
+                # setup/resume each read two matching tables while holding this lock.
+                # Each subsequent slot follows two matching post-write reads in the
+                # same session. Reuse those reads and still wake to check the selected
+                # slot immediately before dispatch. Never reuse a persisted binding.
+                self.keypad.check_session(generation)
                 fresh, checked = await self.keypad.prepare_write(target, slot, battery, generation)
                 if fresh.payload.hex() != working['slots'][slot-1]['raw']:
                     raise ValueError('Selected slot changed')

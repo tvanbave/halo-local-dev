@@ -234,6 +234,39 @@ RL4 lights and A19 bulbs support this verified membership workflow, including
 mixed groups. A change is saved only after matching complete table readbacks;
 uncertain writes are retained for read-only recovery and are not retried.
 
+## Controller setup and recovery
+
+Open **Controllers** and select a wall control. Direct control works offline.
+Home Assistant control needs MQTT, sharing and an automation. Check for an
+existing automation before switching to direct control to avoid duplicate actions.
+
+For a newly paired Accessory Dimmer choose **Choose what it controls**. For
+an existing assignment use **Change control mode or group**. Confirm the
+reviewed destination. The dimmer can acknowledge the change immediately.
+If the bridge asks for a test tap, press On once and release it. Test On,
+Off and held dimming at the lights. Acknowledgement alone cannot show which
+lights responded. An imported dimmer still needs a fresh tap during review.
+
+For **Set up unused buttons for HA**, close HALO Home and wait for each
+battery keypad wake prompt. Press and release Power/Off once per prompt.
+Allow two wakes to read the table, then three per unused button. With four
+empty buttons this normally takes 14 wakes, with about 20 seconds between
+them. Missed replies can add more. Each button gets a fresh check and
+two full verification reads. The bridge preserves assigned buttons.
+
+If a change is uncertain, open **Settings → Operations** and review the
+saved operation for that controller. Follow the prompts there before starting
+another change. A recovery read checks the assignment without repeating a write.
+
+## Diagnostics
+
+Open **Settings → Open diagnostics**. The bridge keeps the last 12 completed
+Bluetooth connections in memory, including their duration and how they ended.
+A restart clears this history. The current relay can stop advertising while
+connected. Its last signal reading may be older than its latest mesh traffic.
+Response times begin at the bridge. An MQTT publish time measures the local
+publish call. Home Assistant may display the change later.
+
 ## Removing lights, controllers, groups and scenes
 
 - **Lights and controllers:** open the item and choose **Advanced tools → Remove
@@ -242,12 +275,15 @@ uncertain writes are retained for read-only recovery and are not retried.
   request, then checks automatically that the device is unpaired. It stays listed
   until removal is verified. If verification cannot finish, use **Settings →
   Operations**; the removal request is not repeated automatically.
-- **Groups:** open the group under **Groups**. Use **Remove lights** first and
-  wait for membership verification, then choose **Remove group…** in its **Remove
-  group** section. Only ordinary empty groups can be removed; protected controller
-  targets are not offered. Removing the empty group changes bridge records only,
-  leaves its lights paired and does not reuse its identifier. Reassign wall
-  controls that still point at the group.
+- To remove a **group**, open it and choose **Remove group…**. Review the
+  lights and affected wall controls. For up to 32 eligible members, **Remove
+  lights and group** verifies each membership change before deleting the empty
+  group. For larger groups remove some lights first. If verification stops,
+  the group remains and earlier verified changes still apply. Review Operations
+  before continuing. Lights stay paired and the group number remains reserved.
+  Reassign affected wall controls under **Controllers**. Protected targets stay
+  hidden. If removing an individual light would leave a controller without its
+  target, reassign the controller or add another group member first.
 - **Scenes:** open **Scenes → Edit / details → Remove scene…**. This clears the
   stored preset from its lights and verifies removal; the lights stay paired.
   **Forget scene…** only removes the bridge record and Home Assistant entry,

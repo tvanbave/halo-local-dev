@@ -9,6 +9,7 @@ from .bridge import LIGHTS
 from .protocol import decode_controller, integer, ping_command, ping_match
 from .lifecycle import reload_inventory, publication_failed
 from .errors import OperationNotStarted
+from .dimmer_control import light_destination, matches_native_destination, setter_ack, setter_flag
 
 
 ACCESSORY_PROGRAMMING = ('accessory_setup', 'accessory_native_setup', 'dimmer_edit')
@@ -55,6 +56,10 @@ def fresh_native_claim(target, journals, retired_claims=(), retired_addresses=()
     return claim
 
 
+# Seconds to wait for a setter acknowledgement before asking the owner to press On.
+ACK_GRACE_S = 3
+
+
 class AccessoryOnboarding:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -69,10 +74,9 @@ class AccessoryOnboarding:
 
     def native_match(self, packet, target, group, product=91):
         event = decode_controller(packet,product)
-        return (packet.crypto_source == target and event is not None
-                and 'brightness' in event and event.get('target') == group)
+        return packet.crypto_source == target and matches_native_destination(packet, event, group)
 
-    async def observe_native(self, identifier, *, dispatch=None, timeout=120, admission=None):
+    async def observe_native(self, identifier, *, dispatch=None, timeout=120, admission=None, token=None):
         r = self.runtime
         generation=r.generation
         j = self.receipt(identifier)
@@ -83,7 +87,12 @@ class AccessoryOnboarding:
                    if j['kind'] == 'accessory_native_setup' else None)
         def fresh(packet):
             return minimum is None or 0 < ((packet.sequence-minimum) & 0xffffff) < 0x800000
-        waiter = (lambda p:fresh(p) and self.native_match(p,target,group,product),future,r.clock())
+        ack = None if token is None else setter_ack(token)
+        def acknowledged(p):
+            # The dimmer's reply to this exact setter, which the HALO app finishes on (dev104).
+            return ack is not None and p.crypto_source == target and p.opcode == 0x73 and p.payload == ack
+        waiter = (lambda p:fresh(p) and (acknowledged(p) or self.native_match(p,target,group,product)),
+                  future,r.clock())
         contradicted = False
         def contradict(packet, when):
             nonlocal contradicted
@@ -91,7 +100,7 @@ class AccessoryOnboarding:
             if (fresh(packet) and packet.crypto_source == target and event and 'brightness' in event
                     and when >= waiter[2]
                     and (j['kind'] == 'accessory_native_setup' or 256 <= event.get('target',0) <= 24575)
-                    and event.get('target') != group):
+                    and not matches_native_destination(packet, event, group)):
                 contradicted = True
                 if not future.done():
                     future.set_exception(RuntimeError('Conflicting native target observed'))
@@ -103,6 +112,9 @@ class AccessoryOnboarding:
                 await r.send(dispatch, generation=generation, admission=admission)
             # The listener is installed before dispatch. Ask for a press only
             # after transport acceptance, and never after an early input/error.
+            if ack is not None and not future.done():
+                # Give the dimmer's acknowledgement a moment before asking for a tap.
+                await asyncio.wait({future}, timeout=ACK_GRACE_S)
             if not future.done():
                 self.progress[target] = 'awaiting_input'
             packet = await asyncio.wait_for(future,timeout)
@@ -111,7 +123,10 @@ class AccessoryOnboarding:
             if contradicted:
                 raise RuntimeError('Conflicting native target observed')
             self.progress[target] = 'observed'
-            return {'sequence':packet.sequence,'payload':packet.payload.hex()}
+            result = {'sequence':packet.sequence,'payload':packet.payload.hex(),'destination':packet.mcp_address}
+            if acknowledged(packet):
+                result['acknowledged'] = True
+            return result
         finally:
             self.progress.pop(target, None)
             r.waiters.remove(waiter)
@@ -196,11 +211,18 @@ class AccessoryOnboarding:
         r = self.runtime
         claim = fresh_native_claim(target, r.store.journals(), r.store.get('retired_claims', []),
                                    r.store.get('retired_addresses', []), receipt=receipt)
-        integer(group, 256, 24575, 'group')
+        integer(group, 256, 65407, 'group')
+        if 24575 < group < 32896:
+            raise ValueError('Expected a lighting group or a light')
         inventory = r.store.inventory()
         devices = [d for d in inventory['devices'] if d['device_id'] == target]
         device = r.core.devices.get(target)
-        groups = [g for g in inventory['groups'] if g['group_id'] == group]
+        if group >= 32896:
+            # Experimental: the dimmer commands one light's own address directly.
+            groups = [light_destination(group, inventory['devices'], r.core.devices,
+                                        r.store.get('retired_addresses', []))]
+        else:
+            groups = [g for g in inventory['groups'] if g['group_id'] == group]
         if (len(devices) != 1 or devices[0]['product_id'] != 91
                 or not device or device.product_id != 91 or len(groups) != 1
                 or groups[0].get('protected') is not False or not groups[0].get('members')):
@@ -225,7 +247,7 @@ class AccessoryOnboarding:
         return claim, groups[0], members
 
     async def setup_native(self, target, group, *, timeout=120):
-        """Program one fresh model-91 claim directly to an ordinary lighting group."""
+        """Program one fresh model-91 claim directly to an ordinary lighting group or one light."""
         r = self.runtime
         if (type(timeout) not in (int, float) or not math.isfinite(timeout)
                 or not 0 < timeout <= 120):
@@ -245,6 +267,8 @@ class AccessoryOnboarding:
                       'members': members, 'token': token, 'original_assignment': 'unknown',
                       'ping_attempted': False, 'assignment_attempted': False,
                       'assignment_read_back': False}
+            if setter_flag(destination) != 1:
+                detail['setter_flag'] = setter_flag(destination)
             identifier = r.store.begin('accessory_native_setup', target, detail)
             r.session()
             generation = r.generation
@@ -281,11 +305,11 @@ class AccessoryOnboarding:
                         raise RuntimeError('Native setup ping evidence expired')
 
                 command = (target.to_bytes(2, 'little') + b'\x73\x00\x1b\0\0' + bytes([token])
-                           + group.to_bytes(2, 'big') + b'\x01\0\0')
+                           + group.to_bytes(2, 'big') + bytes([setter_flag(destination)]) + b'\0\0')
                 observed = await self.observe_native(identifier, dispatch=command, timeout=timeout,
-                                                     admission=dispatch_admission)
+                                                     admission=dispatch_admission, token=token)
                 admit()
-                detail['observed'] = observed
+                detail['acknowledged' if observed.pop('acknowledged', False) is True else 'observed'] = observed
                 return self._accept_native(identifier, detail)
             except BaseException as error:
                 # Once acceptance commits, publication failures cannot turn a
@@ -320,18 +344,21 @@ class AccessoryOnboarding:
         journal = self.receipt(identifier)
         latest = r.native_observations.get(journal['target'])
         observed = detail.get('observed', {})
+        acknowledged = ('observed' not in detail and isinstance(detail.get('acknowledged'), dict)
+                        and detail['acknowledged'].get('payload') == setter_ack(detail['token']).hex())
         if (journal['status'] not in ('attempted', 'uncertain') or not r.mesh_ready or not r.transport.ready
-                or not latest or latest[0]['target'] != detail['reservation']['group_id']
-                or latest[0].get('sequence') != observed.get('sequence')
-                or latest[0].get('payload') != observed.get('payload')
-                or not 0 <= r.clock()-latest[1] <= 15000):
+                or not acknowledged and (not latest or latest[0]['target'] != detail['reservation']['group_id']
+                    or latest[0].get('sequence') != observed.get('sequence')
+                    or latest[0].get('payload') != observed.get('payload')
+                    or not 0 <= r.clock()-latest[1] <= 15000)):
             raise ValueError('Fresh current-session native behavior required')
         self._native_inputs(journal['target'], detail['reservation']['group_id'], receipt=journal)
         with r.store.transaction():
             self.save(identifier, detail, 'verified')
             r.store.set('local_modes', [i for i in r.store.get('local_modes', []) if i != journal['target']])
         result = {'transaction': identifier, 'ready': True, 'mode': 'native',
-                'group': detail['reservation']['group_id'], 'native_behavior_observed': True,
+                'group': detail['reservation']['group_id'], 'native_behavior_observed': not acknowledged,
+                'acknowledged': acknowledged,
                 'assignment_read_back': False, 'original_assignment': 'unknown'}
         try:
             r.core.controllers.local_modes = set(r.store.get('local_modes', []))

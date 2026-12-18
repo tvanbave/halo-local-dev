@@ -111,6 +111,45 @@ function fixture(model=91, mode='ha') {
   }
   ok('A change the bridge finished on the test tap shows done, with no Operations step');
 
+  {
+    // dev104: an Accessory dimmer reviews from the bridge's record and finishes on its acknowledgement.
+    const f=fixture(91,'native');f.view.observed_target=null;
+    f.handler(url=>url==='/api/dimmer/configure'?{accepted:true,job_id:'job-one'}
+      :{target:40001,mode:'native',group:301,revision,recorded:true,baseline:{target:300,observed_ms:900,target_generation:0},valid_for_ms:60000});
+    f.run('openDimmerControl(40001)');
+    assert(f.html().includes('Review change uses the bridge’s record of the current target, so no tap is needed'),f.html());
+    assert(f.html().includes('the change finishes when the dimmer confirms it') && !f.html().includes('Wake-Up'));
+    assert(f.elements['#dimmerControlStatus'].textContent.includes('no tap is needed'));
+    f.elements['#dimmerControlMode'].value='native';f.elements['#dimmerControlGroup'].value='301';
+    await f.run('previewDimmerControl()');
+    assert(f.run('dimmerControlReviewValid(dimmerControlReview)'),f.elements['#dimmerControlStatus'].textContent);
+    f.run('confirmDimmerControl()');await new Promise(setImmediate);
+    assert.equal(f.calls[1].url,'/api/dimmer/configure');
+    assert(f.run('accessoryRequests.get(40001)').message.includes('when the dimmer confirms it'));
+    f.S.status.jobs[40001]={id:'job-one',state:'completed',result:{transaction:'done-ack',mode:'native',group:301,
+      desired_behavior_observed:false,acknowledged:true,acceptance_required:false,accepted_observed_behavior:false,assignment_read_back:false}};
+    f.run('settleAccessoryRequests()');
+    const r=f.run('accessoryRequests.get(40001)');
+    assert.equal(r.completed,true);assert.equal(r.review,false);
+    assert(r.message.includes('Done. The dimmer now controls Study'),r.message);
+    assert(f.run('dimmerControlDetails(dev(40001),keypadView(40001))').includes('finishes when the dimmer confirms it'));
+  }
+  ok('An Accessory dimmer change needs no tap: review from the record, finish on the acknowledgement');
+
+  {
+    const g=fixture(81,'native');g.view.observed_target=null;
+    g.handler(()=>({target:40001,mode:'native',group:301,revision,recorded:true,baseline:{target:300,observed_ms:900,target_generation:0},valid_for_ms:60000}));
+    g.run('openDimmerControl(40001)');
+    assert(!g.html().includes('bridge’s record') && g.html().includes('Wake-Up'));
+    g.elements['#dimmerControlMode'].value='native';g.elements['#dimmerControlGroup'].value='301';
+    await g.run('previewDimmerControl()');
+    assert.equal(g.run('dimmerControlReviewValid(dimmerControlReview)'),false,'Anyplace reviews still need an observed tap');
+    g.S.status.jobs[40001]={id:'job-x',state:'completed',result:{transaction:'t',mode:'native',group:301,
+      acknowledged:false,acceptance_required:false,accepted_observed_behavior:false,assignment_read_back:false}};
+    assert.equal(g.calls.length,1);
+  }
+  ok('Anyplace dimmers keep the wake and tap steps');
+
   let f=fixture(91,'native');f.S.status.mqtt_ready=false;
   f.run('openDimmerControl(40001)');f.elements['#dimmerControlGroup'].value='301';
   await f.run('previewDimmerControl()');assert(f.run('dimmerControlReviewValid(dimmerControlReview)'));

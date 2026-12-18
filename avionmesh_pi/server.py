@@ -1129,6 +1129,12 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             timings = snapshot['status']['command_timings']
             comparable['status'] = dict(snapshot['status'], command_timings=dict(timings, recent=[
                 {k: v for k, v in row.items() if k != 'age_ms'} for row in timings['recent']]))
+            # Stream ages on the existing heartbeat. Advancing clocks alone do
+            # not warrant another full snapshot for every connected browser.
+            for section, ages in (('relay_health', ('uptime_ms', 'connected_ms', 'quiet_for_ms', 'silent_for_ms')),
+                                  ('mqtt_metrics', ('connected_ms',))):
+                comparable['status'][section] = {k: v for k, v in snapshot['status'].get(section, {}).items()
+                                                 if k not in ages}
             signature = json.dumps(comparable, separators=(',', ':'))
             if signature != stream_signature:
                 stream_revision += 1

@@ -7,8 +7,8 @@
   investigate the remaining pause from Off, and design keypad scene assignment.
   See the [scene guide](SCENES.md).
 
-- Reduce manual wake presses during battery-keypad setup, based on captured app
-  timing and preserved verification/recovery rules.
+- Confirm the shorter battery keypad setup on hardware, including interruption
+  recovery and a changed slot immediately before programming.
 - Verify HA automations and long sleep/wake behavior for the battery keypad.
 - Complete Anyplace slider, native control, sleep/wake and restart acceptance.
 - Test existing-controller group changes and HA/native mode switches on more units.

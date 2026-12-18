@@ -48,6 +48,31 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   catch(error){results.push({name,passed:false,error:error.message});await p.screenshot({path:path.join(evidence,name+'-failure.png'),fullPage:true});}
   finally{await context.close();}
  }
+ for(const mobile of [false,true])await scenario('diagnostics-'+(mobile?'phone':'desktop'),async(p,s)=>{
+  s.handlers['GET /api/settings/relay']=({send})=>send({candidates:[{address:'02:00:00:00:00:01',name:'Theatre 1'}]});
+  await p.evaluate(()=>{
+    Object.assign(S.status,{mesh_ready:true,mqtt_enabled:true,mqtt_ready:true,
+      relay_health:{watching:'02:00:00:00:00:01',uptime_ms:7200000,connected_ms:96000,quiet_for_ms:3000,failures:2,
+        history:[{address:'02:00:00:00:00:01',ended_at:1700000000,duration_ms:45000,reason:'silent',frames:77}]},
+      mqtt_metrics:{connected_ms:8000,counters:{command_failed:2}},command_timings:{recent:[{id:1,target:40001,
+        status:'reported',source:'mqtt',members:1,members_matched:1,first_report_ms:123}]}});
+  });
+  await p.getByRole('button',{name:'Open diagnostics'}).click();
+  await p.getByRole('heading',{name:'Diagnostics'}).waitFor();
+  await p.waitForFunction(()=>document.querySelector('#main').innerText.includes('Theatre 1'));
+  const text=await p.locator('#main').innerText();
+  for(const value of ['2 h 0 min','1 min 36 s','8 s','Stopped responding','77 messages received'])assert(text.includes(value),value);
+  await p.locator('.command-timings summary').click();
+  assert((await p.locator('#main').innerText()).includes('123 ms'));
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  const links=await p.evaluate(()=>removalLinks({native_dependencies:[{controller:40001,destination:300,direct:false},
+    {controller:40002,destination:40001,direct:true},{controller:40001,destination:301,direct:false}],
+    affected_groups:[{group_id:300,name:'Theatre',members:[40001]},{group_id:301,name:'Hall',members:[40001,40002]}]},true));
+  assert(links.includes('Theatre 1 → Theatre')&&links.includes('Controller #40002 → this device')&&!links.includes('Hall'));
+  await p.getByRole('button',{name:'Back to Settings'}).click();
+  assert.equal(await p.evaluate(()=>S.view),'settings');
+  assert(!s.calls.some(c=>c.method==='POST'));
+ },mobile);
  const credentials=async p=>{if(await p.locator('#cloudEmail').isHidden())await p.locator('[data-settings-panel=cloud] summary').click();await p.getByLabel('Cloud account email',{exact:true}).fill('owner@example.invalid');await p.getByLabel('Cloud account password',{exact:true}).fill('synthetic-cloud-password');};
  const preview=async p=>{await credentials(p);await p.getByRole('button',{name:'Preview cloud import',exact:true}).click();await p.getByRole('button',{name:'Import reviewed metadata',exact:true}).waitFor();};
  await scenario('mqtt-drafts-survive-snapshot-and-navigation',async(p,s)=>{

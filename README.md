@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Development build 0.5.0.dev100" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev100-orange">
+  <img alt="Development build 0.5.0.dev105" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev105-orange">
   <img alt="Runs on Raspberry Pi" src="https://img.shields.io/badge/runs%20on-Raspberry%20Pi-c51a4a">
   <img alt="Local control, no cloud login for daily use" src="https://img.shields.io/badge/control-local%2C%20no%20cloud%20login-2c68a8">
   <img alt="Licence LGPL-3.0-only" src="https://img.shields.io/badge/licence-LGPL--3.0--only-blue">
@@ -33,7 +33,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Development build: 0.5.0.dev100.** This build is for experienced testers, not
+> **Development build: 0.5.0.dev105.** This build is for experienced testers, not
 > a one-click replacement for the app. Full hardware parity and unattended recovery
 > are still being tested; read [Hardware status](#hardware-status) before you rely on it.
 > HALO Local is not an official Cooper Lighting or Avi-on product, and it is not
@@ -199,7 +199,8 @@ on real hardware.
 | Controllers | Set each keypad button, or an Accessory Dimmer, to control a HALO lighting group directly over Bluetooth or to send its presses to Home Assistant as events for your automations. |
 | Home Assistant | Configure MQTT in **Settings** and share selected devices and groups. |
 | Existing networks | On a new installation, import an existing HALO Home / Avi-on network key, devices and groups. Later syncs review compatible inventory updates on that same network. |
-| Removal | Remove lights and controllers with dependency review and verification; cloud-imported lights also require physical confirmation. Remove empty groups, and remove scene presets or forget their bridge records. [Removal options](docs/SETUP.md#removing-lights-controllers-groups-and-scenes). |
+| Removal | Remove lights and controllers with dependency review and verification; cloud-imported lights also require physical confirmation. Remove a group and verify each light leaves it. Remove scene presets or forget their bridge records. [Removal options](docs/SETUP.md#removing-lights-controllers-groups-and-scenes). |
+| Diagnostics | Open **Settings → Open diagnostics** to check connection uptime, relay history, command response times and communication errors. |
 | Bridge updates | Check for public dev builds in **Settings → Bridge updates**. Enable the Pi updater once to install a release from the browser. [Setup instructions](docs/INSTALL.md#update-from-settings). |
 | Backup & restore | Fresh installations support LAN backups and restores with optional file encryption. Review and restore on this bridge or an empty replacement Pi. Preserves paired identities and MQTT discovery identifiers; physical acceptance is pending. [Backup guide](docs/BACKUP.md). |
 | Safety | Review incomplete operations explicitly; uncertain writes are not retried by refreshes or reconnects. |
@@ -212,7 +213,7 @@ on real hardware.
 | HALO recessed lights and A19 | Commissioning and local/group/HA control tested | More models and long-term reliability |
 | Wired scene keypad (127) | Four buttons, native and HA events, restart tested | More installations and recovery cases |
 | HIWAC Accessory Dimmer (91) | Native and HA power/held dimming tested | Changing existing targets/modes across devices. Switching a cloud-imported dimmer to HA-only control has passed offline tests and awaits a physical check. |
-| Battery scene keypad (126) | Four HA mappings and cached events after restart tested | HA automation, longer sleep/wake, fewer setup wakes |
+| Battery scene keypad (126) | Four HA mappings and cached events after restart tested | HA automation, longer sleep/wake and the shorter setup sequence on hardware |
 | HALO Anyplace dimmer (81) | Commissioning and HA power tested | Slider, native mode, sleep/wake and restart |
 
 **Known limitations**
@@ -274,10 +275,11 @@ scenes use Home Assistant's MQTT scene integration. Details are in
 
 ### Wall controls as automation triggers
 
-Each keypad button, and each Accessory Dimmer, can work in one of two ways:
+Choose how each keypad button or Accessory Dimmer controls the lights.
 
 - **Direct group.** The control switches a HALO lighting group itself, over
-  Bluetooth. This works with no broker and when Home Assistant is offline.
+  Bluetooth. This works even when Home Assistant is offline. Accessory Dimmers
+  also support experimental direct control of a single light.
 - **Home Assistant.** The control is pointed at a placeholder target that no light
   listens to. The bridge sees each press and publishes it to Home Assistant as an
   event. A press switches nothing by itself: your automation decides what happens,
@@ -287,8 +289,14 @@ Each keypad button, and each Accessory Dimmer, can work in one of two ways:
 To use the second way:
 
 - **Keypad:** open it on the page, set a button to **Home Assistant** and save.
-- **Accessory Dimmer:** open it and choose **Set up Home Assistant control**. This
-  is for a newly paired dimmer, and the page asks you to press it during setup.
+- For an **Accessory Dimmer**, open **Controllers** and choose **Choose what it
+  controls** or **Change control mode or group**, then **Home Assistant**. Review
+  the change and confirm. Tap On once if the bridge asks. For a cloud import,
+  use **Switch to Home Assistant only** and follow its prompts. Check the lights
+  and events before relying on the new assignment.
+- For a **battery keypad**, **Set up unused buttons for HA** preserves existing
+  assignments. Allow two initial wakes and three more per unused button when
+  all reads succeed. [Controller and recovery guide](docs/SETUP.md#controller-setup-and-recovery).
 
 Then choose **Add to Home Assistant** for the control. In Home Assistant it appears
 as a device with one event entity for each input, each with a matching device

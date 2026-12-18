@@ -1,6 +1,7 @@
 """Accessory prompts follow the real listener, accepted send, and owning HTTP job."""
 import asyncio
 import unittest
+from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 from avionmesh_pi.protocol import decrypt_mcp
 from avionmesh_pi.server import create_app, _JobAccessoryProgress
@@ -108,13 +109,16 @@ class AccessoryProgressHttpTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.ping_started.wait(),1)
         return accepted
 
+    async def ping_and_write(self):
+        self.ping.set();await asyncio.wait_for(self.assignment_started.wait(),1)
+        job,_=await self.job();self.assertEqual(job['progress']['phase'],'writing')
+        self.assignment.set()
+
     async def await_input(self,accepted,operation):
         job,instance=await self.job()
         self.assertEqual(job['progress'],{'phase':'preparing','job_id':accepted['job_id'],
             'target':40001,'product_id':91,'operation':operation,'instance':instance})
-        self.ping.set();await asyncio.wait_for(self.assignment_started.wait(),1)
-        job,_=await self.job();self.assertEqual(job['progress']['phase'],'writing')
-        self.assignment.set()
+        await self.ping_and_write()
         for _ in range(20):
             job,_=await self.job()
             if job.get('progress',{}).get('phase')=='awaiting_input':break
@@ -139,8 +143,28 @@ class AccessoryProgressHttpTests(unittest.IsolatedAsyncioTestCase):
         await self.finish_input()
 
     async def test_native_prompt_uses_same_correlated_listener(self):
-        accepted=await self.begin(True);await self.await_input(accepted,'accessory_native_setup')
-        await self.finish_input()
+        # dev104: the prompt waits briefly for the setter acknowledgement. None arrives here,
+        # so after that grace the owner is still asked to press On.
+        with patch('avionmesh_pi.accessory.ACK_GRACE_S', 0.05):
+            accepted=await self.begin(True)
+            await self.ping_and_write()
+            for _ in range(10):
+                job,_=await self.job()
+                if job.get('progress',{}).get('phase')=='awaiting_input':break
+                await asyncio.sleep(0.02)
+            self.assertEqual(job['progress']['phase'],'awaiting_input')
+            self.assertEqual(job['progress']['operation'],'accessory_native_setup')
+            await self.finish_input()
+
+    async def test_native_prompt_waits_for_the_acknowledgement_grace(self):
+        accepted=await self.begin(True)
+        await self.ping_and_write()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        job,_=await self.job()
+        self.assertEqual(job['progress']['phase'],'writing')
+        self.assertEqual(job['progress']['job_id'],accepted['job_id'])
+        await self.finish_input()  # a tap during the grace still finishes setup
 
     async def test_session_loss_removes_prompt_and_does_not_resend(self):
         accepted=await self.begin();await self.await_input(accepted,'accessory_setup')

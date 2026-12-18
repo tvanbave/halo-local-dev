@@ -442,6 +442,15 @@ async function finishCapture(id, keep) {
   } catch (e) { t.message = 'Could not finish the recording. ' + e.message; }
   t.busy = false; renderSoon();
 }
+function removalLinks(preview, blocked) {
+  const labels = (preview.native_dependencies || []).flatMap(dep => {
+    const group = (preview.affected_groups || []).find(g => g.group_id === dep.destination);
+    if (blocked && !dep.direct && group?.members?.length !== 1) return [];
+    const name = dev(dep.controller)?.name || 'Controller #' + dep.controller;
+    return [dep.direct ? name + ' → this device' : name + ' → ' + (group?.name || 'group #' + dep.destination)];
+  });
+  return [...new Set(labels)].join(', ');
+}
 async function removeDevice(id) {
   const d = dev(id); if (!d || !opsToolsAllowed(id) || opsTool(id).removalUncertain || S.status?.capabilities?.unclaim !== true) return;
   const t = opsTool(id); t.busy = true; t.message = 'Checking removal requirements…'; renderSoon();
@@ -456,13 +465,16 @@ async function removeDevice(id) {
       const reasons = {active_relay_requires_reconnection:'This device is the bridge’s current Bluetooth relay. Connect through another device first.',
         native_controller_targets_device:'A controller targets this device directly. Change that assignment first.',
         native_controller_group_would_be_empty:'This would empty a group used by a native controller. Change its assignment first.'};
-      t.message = 'Removal is not available. ' + ((preview.blockers || []).map(reason => reasons[reason] || reason).join(' ') || 'The bridge may be busy or an operation needs review.');
+      const links = removalLinks(preview, true);
+      t.message = 'Removal is not available. ' + ((preview.blockers || []).map(reason => reasons[reason] || reason).join(' ') || 'The bridge may be busy or an operation needs review.')
+        + (links ? ' Check these assignments in Controllers before removing this device. ' + links : '');
       t.review = true;
       return;
     }
     const groups = (preview.affected_groups || []).map(g => `${g.name} (${g.members.length - 1} light${g.members.length - 1 === 1 ? '' : 's'} remaining)`).join(', ');
     const impact = groups ? `\n\nRemoved from these groups: ${groups}.` : '';
-    const native = (preview.native_dependencies || []).length ? '\nNative controller assignments to these groups will remain in place.' : '';
+    const links = removalLinks(preview, false);
+    const native = links ? '\nNative controller assignments to these groups will remain in place. ' + links : '';
     const verification = preview.requires_owner_confirmation === true
       ? 'This light was cloud-imported without its original hardware identity. The bridge checks that it answers, scans for unpaired devices, then sends removal once. You must identify and confirm the light you saw reset in Operations before its old entry is removed. Keep it powered on; no removal is retried.'
       : 'The bridge sends one removal request, then checks automatically that it is unpaired. Keep it powered on. It stays listed until verified; the removal command is never repeated.';

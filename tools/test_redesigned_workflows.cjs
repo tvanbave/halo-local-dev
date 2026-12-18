@@ -714,7 +714,7 @@ function fixture() {
     await p.evaluate(snapshot=>{applySnapshot(snapshot);openDrawer('device',40003);},clone(s.snapshot));
     await p.getByText('Anyplace dimmer control',{exact:true}).waitFor();
     await p.getByText('Direct group control',{exact:true}).click();
-    assert(await p.getByRole('button',{name:'Choose direct group',exact:true}).isDisabled());
+    assert(await p.getByRole('button',{name:'Choose group or light',exact:true}).isDisabled());
     assert.equal(await p.getByRole('button',{name:'Set up Home Assistant control',exact:true}).count(),0);
     assert.equal(await p.getByRole('button',{name:'Read button assignments',exact:true}).count(),0);
     await p.evaluate(()=>openAccessorySetup(40003));
@@ -1817,7 +1817,7 @@ function fixture() {
     s.snapshot.controllers[0].accessory_native={state:'not_configured'};
     Object.assign(s.snapshot.status,{mqtt_enabled:false,mqtt_ready:false});
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
-    await p.getByRole('button',{name:'Choose direct group',exact:true}).click();
+    await p.getByRole('button',{name:'Choose group or light',exact:true}).click();
     const select=p.getByLabel('Group or light',{exact:true});
     await select.selectOption('300');
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
@@ -1829,7 +1829,7 @@ function fixture() {
       return send({accepted:true,job_id:'native-one'},202);
     };
     await p.getByRole('button',{name:'Start direct setup',exact:true}).click();
-    await p.getByText(/Setup accepted\. Wait for the button prompt/).waitFor();
+    await p.getByText(/Setup accepted\. It usually finishes within a few seconds/).waitFor();
     assert.equal(s.calls.filter(c=>c.path==='/api/controller/setup-native').length,1);
     assert(!s.calls.some(c=>c.path==='/api/controller/setup'));
     s.snapshot.status.jobs[40003]={id:'native-one',state:'completed',result:{transaction:'native-receipt',ready:true,mode:'native',group:300,native_behavior_observed:true,assignment_read_back:false}};
@@ -1840,36 +1840,62 @@ function fixture() {
     assert(!await p.getByRole('button',{name:'Set up Home Assistant control',exact:true}).count());
     await p.screenshot({path:path.join(evidence,'native-dimmer.png'),fullPage:true});
   });
+  await scenario('new-accessory-one-primary-action-phone',async(p,s)=>{
+    await accessory(p,s);
+    const v=s.snapshot.controllers[0];
+    v.control_configuration={state:'not_configured',configured:false,mode:null,group:null,transaction:null};
+    v.actions.configure_control={enabled:true};v.actions.setup_native={enabled:true};
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    const choose=p.getByRole('button',{name:'Choose what it controls',exact:true});
+    await choose.waitFor();
+    assert(await choose.isEnabled());
+    assert.equal(await p.getByRole('button',{name:'Set up direct control'}).count(),0);
+    await p.getByText('Other setup options',{exact:true}).click();
+    assert(await p.getByRole('button',{name:'Set up direct control'}).isVisible());
+    await choose.click();
+    assert(await p.getByLabel('Control mode',{exact:true}).isVisible());
+    assert(!s.calls.some(c=>c.path==='/api/dimmer/configure'));
+  },true);
   await scenario('fresh-accessory-single-light',async(p,s)=>{
-    // dev100: a light without a group of its own gets one, then the dimmer setup continues on it.
+    // dev101: a dimmer is set up straight to one light by the light's own address. No group is created.
     await accessory(p,s);
     s.snapshot.inventory.groups[0].members=[40001,40002];
     s.snapshot.controllers[0].actions.setup_native={enabled:true,reason:'available'};
     s.snapshot.controllers[0].accessory_native={state:'not_configured'};
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
-    await p.getByRole('button',{name:'Choose direct group',exact:true}).click();
+    await p.getByRole('button',{name:'Choose group or light',exact:true}).click();
     const select=p.getByLabel('Group or light',{exact:true});
-    assert.equal(await p.locator('#accessoryGroup optgroup[label="Single light"] option').count(),2);
-    await select.selectOption('light:40002');
-    await p.getByText(/Theatre 2 is not in a group of its own yet/).waitFor();
+    assert.equal(await p.locator('#accessoryGroup optgroup[label="Single light (experimental)"] option').count(),2);
+    await select.selectOption('40002');
+    await p.getByText(/Experimental: the dimmer will control only Theatre 2, by the light’s own address\. No group is created/).waitFor();
     await p.screenshot({path:path.join(evidence,'single-light-choice.png'),fullPage:true});
     s.handlers['/api/controller/setup-native']=({body,send})=>{
-      assert.deepEqual(body,{target:40003,group:301});
+      assert.deepEqual(body,{target:40003,group:40002});
+      s.snapshot.status.jobs[40003]={id:'native-light',state:'running'};
+      s.snapshot.controllers[0].actions.setup_native={enabled:false,reason:'operation_in_progress'};
       return send({accepted:true,job_id:'native-light'},202);
     };
-    await p.getByRole('button',{name:'Create its group',exact:true}).click();
-    await p.waitForFunction(()=>document.querySelector('#accessoryGroup')?.value==='301');
-    assert(await p.getByRole('button',{name:'Start direct setup',exact:true}).isVisible());
-    assert.deepEqual(s.calls.filter(c=>['/api/metadata','/api/rooms/membership'].includes(c.path)||/^\/api\/(controller|dimmer)\//.test(c.path)).map(c=>c.path),
-      ['/api/metadata','/api/rooms/membership'],'the group comes first; nothing is sent to the dimmer yet');
-    assert.equal(s.calls.find(c=>c.path==='/api/metadata').body.name,'Theatre 2');
-    assert.deepEqual(s.calls.find(c=>c.path==='/api/rooms/membership').body,{targets:[40002],group:301,member:true});
-    assert(s.dialogs.some(m=>m.includes('Create the group “Theatre 2” and add Theatre 2 to it?')));
-    assert.equal(await p.locator('#accessoryGroup option:checked').textContent(),'Theatre 2');
-    await p.screenshot({path:path.join(evidence,'single-light-group-ready.png'),fullPage:true});
     await p.getByRole('button',{name:'Start direct setup',exact:true}).click();
-    await p.getByText(/Setup accepted\. Wait for the button prompt/).waitFor();
-    assert.equal(s.calls.filter(c=>c.path==='/api/controller/setup-native').length,1);
+    await p.getByText(/Setup accepted\. It usually finishes within a few seconds/).waitFor();
+    assert.deepEqual(s.calls.filter(c=>['/api/metadata','/api/rooms/membership'].includes(c.path)||/^\/api\/(controller|dimmer)\//.test(c.path)).map(c=>c.path),
+      ['/api/controller/setup-native'],'no group is created or changed');
+    s.snapshot.status.jobs[40003]={id:'native-light',state:'completed',result:{transaction:'light-receipt',ready:true,mode:'native',group:40002,native_behavior_observed:true,assignment_read_back:false}};
+    s.snapshot.controllers[0].accessory_native={state:'configured',target:40002,direct_light:true,transaction:'light-receipt'};
+    s.snapshot.controllers[0].control_configuration={state:'configured',configured:true,mode:'native',group:40002,direct_light:true,transaction:'light-receipt',assignment_read_back:false};
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByText('Direct light control: Theatre 2',{exact:true}).waitFor();
+    await p.screenshot({path:path.join(evidence,'single-light-configured.png'),fullPage:true});
+  });
+  await scenario('dimmer-group-deleted-status',async(p,s)=>{
+    // dev101: a dimmer whose group was deleted says so instead of "waiting for a test tap".
+    await accessory(p,s);
+    s.snapshot.controllers[0].control_configuration={state:'needs_review',configured:false,mode:'native',group:262,reason:'destination_removed',transaction:null,assignment_read_back:false};
+    s.snapshot.controllers[0].actions.configure_control={enabled:true,reason:'available'};
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByText('The group this dimmer controlled was removed',{exact:true}).waitFor();
+    assert(!await p.getByText(/waiting for a test tap/).count());
+    assert(await p.getByRole('button',{name:'Choose what it controls',exact:true}).isEnabled());
+    await p.screenshot({path:path.join(evidence,'dimmer-group-deleted.png'),fullPage:true});
   });
   const configuredDimmer = async(p,s,model,mode) => {
     await (model===81?anyplace:accessory)(p,s);
@@ -1915,7 +1941,7 @@ function fixture() {
     await p.waitForFunction(()=>!document.querySelector('#dimmerControlApply').disabled);
     await p.screenshot({path:path.join(evidence,'configured-native-group-review.png'),fullPage:true});
     await p.getByRole('button',{name:'Confirm change',exact:true}).click();
-    await p.getByText(/Waiting for the dimmer/).waitFor();
+    await p.getByText(/Waiting for the dimmer|Sending the change/).first().waitFor();
     assert.deepEqual(s.calls.find(c=>c.path==='/api/dimmer/configure').body,
       {target:40003,mode:'native',group:301,baseline:{target:300,observed_ms:100,target_generation:1},revision:'b'.repeat(64)});
     assert.equal(s.calls.filter(c=>c.path==='/api/dimmer/configure').length,1);
@@ -1931,7 +1957,7 @@ function fixture() {
       await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
       await p.getByRole('button',{name:'Switch to Home Assistant only'}).click();
       assert(!await p.getByLabel('Group or light',{exact:true}).isVisible());
-      assert(!await p.getByRole('button',{name:'Set up direct group'}).count());
+      assert(!await p.getByRole('button',{name:'Set up direct control'}).count());
       assert(await p.getByRole('button',{name:'Review change'}).isDisabled());
       assert(await p.getByRole('button',{name:'Confirm change'}).isDisabled());
       assert(!s.calls.some(c=>c.path==='/api/dimmer/configure'));
@@ -1940,7 +1966,7 @@ function fixture() {
       await p.getByRole('button',{name:'Review change'}).click();
       await p.getByText(/replace native target #270/).waitFor();
       await p.getByRole('button',{name:'Confirm change'}).click();
-      await p.getByText(/Waiting for the dimmer/).waitFor();
+      await p.getByText(/Waiting for the dimmer|Sending the change/).first().waitFor();
       assert.deepEqual(s.calls.filter(c=>c.path==='/api/dimmer/configure').map(c=>c.body),
         [{target:40003,mode:'ha',baseline:v.observed_target.baseline,revision:'b'.repeat(64)}]);
       assert(!s.calls.some(c=>c.path==='/api/controller/setup' || c.path==='/api/claim'));
@@ -1954,7 +1980,7 @@ function fixture() {
     await p.getByRole('button',{name:'Review change',exact:true}).click();
     await p.waitForFunction(()=>!document.querySelector('#dimmerControlApply').disabled);
     await p.getByRole('button',{name:'Confirm change',exact:true}).click();
-    await p.getByText(/Waiting for the dimmer/).waitFor();
+    await p.getByText(/Waiting for the dimmer|Sending the change/).first().waitFor();
     const request=s.calls.find(c=>c.path==='/api/dimmer/configure').body;
     assert.equal(request.mode,'ha');assert(!Object.hasOwn(request,'group'));
     s.snapshot.status.jobs[40003]={id:'mode-change',state:'completed',result:{transaction:'mode-receipt',mode:'ha',group:24574,
@@ -1977,7 +2003,7 @@ function fixture() {
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
     await p.getByRole('button',{name:'Change control mode or group',exact:true}).click();
     await p.getByLabel('Control mode',{exact:true}).selectOption('native');
-    await p.getByLabel('Group or light',{exact:true}).selectOption('301');
+    await p.getByLabel('Lighting group',{exact:true}).selectOption('301');
     assert(await p.getByText(/Switching to direct control does not disable an existing HA automation/).isVisible());
     assert(await p.getByText(/small Wake-Up button on the bottom once immediately/).isVisible());
     await p.getByRole('button',{name:'Review change',exact:true}).click();
@@ -2025,7 +2051,7 @@ function fixture() {
     await p.getByRole('button',{name:'Review change',exact:true}).click();
     await p.waitForFunction(()=>!document.querySelector('#dimmerControlApply').disabled);
     await p.getByRole('button',{name:'Confirm change',exact:true}).click();
-    await p.getByText(/Waiting for the dimmer/).waitFor();
+    await p.getByText(/Waiting for the dimmer|Sending the change/).first().waitFor();
     s.snapshot.status.jobs[40003]={id:'mode-change',state:'needs_review',result:{transaction:'timeout-receipt',mode:'ha',group:24574}};
     s.snapshot.status.pending_transactions=1;s.snapshot.controllers[0].control_configuration.state='needs_review';
     await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from avionmesh_pi import runtime as runtime_module
-from avionmesh_pi.mqtt import HELD_COMMAND_MS, MqttService, merge_light_values
+from avionmesh_pi.mqtt import COMMAND_LIFETIME_MS, HELD_COMMAND_MS, MqttService, merge_light_values
 from avionmesh_pi.protocol import decrypt_mcp
 from avionmesh_pi.relay_health import (PROBE_MISSES, PROBE_QUIET_MS, PROBE_RETRY_MS, RelayHealth,
                                        SKIP_FIRST_SECONDS)
@@ -389,9 +389,76 @@ class HeldCommandTests(HoldCase):
         self.send(LAMP, b'{"state":"ON","brightness":200}')
         self.send(LAMP, b'{"color_temp":3000}')
         self.send(LAMP, b'{"brightness":90}')
-        self.assertEqual(self.mqtt.held[LAMP][1], {'color_temp': 3000, 'brightness': 90})
+        self.assertEqual(self.mqtt.held[LAMP].values, {'color_temp': 3000, 'brightness': 90})
         self.send(LAMP, b'{"state":"OFF"}')
-        self.assertEqual(self.mqtt.held[LAMP][1], {'state': 'OFF'})
+        self.assertEqual(self.mqtt.held[LAMP].values, {'state': 'OFF'})
+        self.assertEqual(self.mqtt.held[LAMP].field_times, {'state': self.clock()})
+
+    async def test_fresh_colour_cannot_revive_expired_on_or_level(self):
+        self.drop_link()
+        self.send(LAMP, b'{"state":"ON","brightness":200}')
+        self.clock.advance(35_000)
+        self.send(LAMP, b'{"color_temp":3000}')
+        self.clock.advance(1_000)
+        self.restore_link()
+        self.assertEqual(self.mqtt.commands[LAMP].values, {'color_temp': 3000})
+        self.assertEqual(self.mqtt.counts['held_fields_expired'], 2)
+        self.assertEqual(self.mqtt.counts['held_command_expired'], 0)
+        await self.run_commands()
+        packets = [decrypt_mcp(frame, KEY) for frame in self.transport.frames]
+        self.assertEqual([p.payload[1] for p in packets if p.payload[0] == 0], [29])
+
+    async def test_queued_adjustments_keep_separate_ages_when_link_drops(self):
+        self.send(LAMP, b'{"color_temp":3000}')
+        self.clock.advance(2_000)
+        self.send(LAMP, b'{"brightness":90}')
+        self.drop_link()
+        self.clock.advance(HELD_COMMAND_MS - 1_000)
+        self.restore_link()
+        self.assertEqual(self.mqtt.commands[LAMP].values, {'brightness': 90})
+        self.assertEqual(self.mqtt.counts['held_fields_expired'], 1)
+
+    async def test_expired_live_queue_cannot_enter_a_hold(self):
+        self.send(LAMP, b'{"state":"ON"}')
+        self.clock.advance(COMMAND_LIFETIME_MS + 1)
+        self.drop_link()
+        self.assertEqual(self.mqtt.held, {})
+        self.assertEqual(self.mqtt.counts['expired_command'], 1)
+
+    async def test_second_disconnect_preserves_the_first_receipt_time(self):
+        self.drop_link()
+        self.send(LAMP, b'{"state":"ON"}')
+        self.clock.advance(20_000)
+        self.restore_link()
+        self.send(LAMP, b'{"color_temp":4000}')
+        self.drop_link()
+        self.clock.advance(11_000)
+        self.restore_link()
+        self.assertEqual(self.mqtt.commands[LAMP].values, {'color_temp': 4000})
+
+    async def test_held_expiry_checked_again_before_first_setter(self):
+        self.drop_link()
+        self.send(LAMP, b'{"state":"ON"}')
+        self.clock.advance(HELD_COMMAND_MS - 1)
+        self.send(LAMP, b'{"color_temp":3000}')
+        self.restore_link()
+        self.assertEqual(self.mqtt.commands[LAMP].values, {'state': 'ON', 'color_temp': 3000})
+        self.clock.advance(2)
+        await self.run_commands()
+        packets = [decrypt_mcp(frame, KEY) for frame in self.transport.frames]
+        self.assertEqual([p.payload[1] for p in packets if p.payload[0] == 0], [29])
+
+    async def test_latest_off_wins_and_held_targets_keep_last_update_order(self):
+        self.drop_link()
+        self.send(LAMP, b'{"state":"ON","brightness":100,"color_temp":3000}')
+        self.send(291, b'{"state":"ON"}')
+        self.clock.advance(2_000)
+        self.send(LAMP, b'{"state":"OFF"}')
+        self.assertEqual(list(self.mqtt.held), [291, LAMP])
+        self.clock.advance(HELD_COMMAND_MS - 1_000)
+        self.restore_link()
+        self.assertEqual(list(self.mqtt.commands), [LAMP])
+        self.assertEqual(self.mqtt.commands[LAMP].values, {'state': 'OFF'})
 
     async def test_old_held_commands_are_not_sent(self):
         self.drop_link()
@@ -424,6 +491,20 @@ class HeldCommandTests(HoldCase):
         self.drop_link()
         self.send(LAMP, b'{"state":"ON"}')
         self.assertEqual(self.runtime.mqtt_metrics()['held_commands'], 1)
+
+    async def test_broker_uptime_survives_radio_reconnect_only(self):
+        self.mqtt._connection(True)
+        self.assertEqual(self.runtime.mqtt_metrics()['connected_ms'], 0)
+        self.clock.advance(5_000)
+        self.drop_link()
+        self.clock.advance(750)
+        self.restore_link()
+        self.assertEqual(self.runtime.mqtt_metrics()['connected_ms'], 5_750)
+        self.mqtt._connection(False)
+        self.assertIsNone(self.runtime.mqtt_metrics()['connected_ms'])
+        self.clock.advance(10_000)
+        self.mqtt._connection(True)
+        self.assertEqual(self.runtime.mqtt_metrics()['connected_ms'], 0)
 
 
 class MergeTests(unittest.TestCase):
