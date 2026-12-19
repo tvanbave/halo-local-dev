@@ -221,7 +221,10 @@ def _first_request_timeout(journal):
 
 
 # Every model the bridge pairs. Battery models are found only while awake.
-PAIRABLE_MODELS = (93, 134, 127, 126, 91, 81)
+# These HALO loads support ordinary pairing on an existing mesh only. Never
+# offer them as manual identification guesses for an unknown advertisement.
+CATALOG_LOADS = (90, 94, 97, 167)
+PAIRABLE_MODELS = (93, 134, 127, 126, 91, 81) + CATALOG_LOADS
 BATTERY_MODELS = (81, 126)
 _NO_KEY_PHASES = {'public_key': range(2, 8), 'confirm': (8,), 'random': (9,), 'device_id': (10,)}
 
@@ -244,6 +247,19 @@ def claim_identity_consistent(identity, product):
     if product == 126:
         return hint['candidate_model'] is None and (hint['vendor'], hint['product']) != ANYPLACE_ADVERTISED
     return hint['candidate_model'] == product
+
+
+def completed_catalog_claim(detail):
+    """Match a local load to its complete association before relying on its identity."""
+    from .association import uuid_hash
+    identity, product = detail.get('uuid'), detail.get('product_id')
+    return (product in CATALOG_LOADS and isinstance(identity, str) and len(identity) == 32
+            and claim_identity_consistent(identity, product)
+            and type(detail.get('uuid_hash')) is int and detail['uuid_hash'] == uuid_hash(bytes.fromhex(identity))
+            and detail.get('association_complete') is True and detail.get('inventory_complete') is True
+            and detail.get('setup_requested') is False
+            and type(detail.get('submissions_attempted')) is int and detail['submissions_attempted'] == 12
+            and type(detail.get('submissions_accepted')) is int and detail['submissions_accepted'] == 12)
 
 
 def no_key_claim_profile(journal):

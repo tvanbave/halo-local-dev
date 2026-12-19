@@ -74,7 +74,12 @@ def describe_scene_message(packet):
     if packet.opcode != 0x73 or len(p) < 2:
         return None
     binding = len(p) == 8 and p[:3] == b'\x01\x30\0' and 1 <= p[3] <= 4 and p[6] == 0x20
-    if p[1] != SCENE_NOUN and not binding:
+    # Keep a possible primary assignment frame for comparison with the
+    # subsequent READ. The read shape alone does not establish a writer.
+    assignment = (len(p) == 10 and p[:4] == b'\x02\x30\0\0'
+                  and 32896 <= packet.mcp_address <= 65407
+                  and 1 <= p[5] <= 4 and p[8] == 0x20)
+    if p[1] != SCENE_NOUN and not (binding or assignment):
         return None
     if len(p) > 23:
         raise ValueError('Invalid scene observation size')
@@ -87,6 +92,10 @@ def describe_scene_message(packet):
         result.update(kind='keypad_scene_binding_candidate', slot=p[3],
                       target_reference_raw=int.from_bytes(p[4:6], 'big'),
                       flags_raw=p[6], value_raw=p[7])
+    elif assignment:
+        result.update(kind='keypad_scene_insert_candidate', slot=p[5],
+                      correlation_token_raw=p[4], target_reference_raw=int.from_bytes(p[6:8], 'big'),
+                      flags_raw=p[8], value_raw=p[9])
     elif p[0] == 4 and len(p) == 5:
         result.update(kind='scene_count_candidate', header_byte_raw=p[2],
                       reported_count_raw=p[3], reported_capacity_raw=p[4])

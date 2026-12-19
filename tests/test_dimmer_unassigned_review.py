@@ -80,13 +80,46 @@ class UnassignedDimmerReviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.journals()[-1]['detail']['baseline']['target'], 0)
                 self.assertIsNone(self.store.journals()[-1]['detail']['source_group'])
                 self.assertEqual((self.status()['state'], self.status()['group']), ('configured', 261))
-                # Accessory dimmers can review their new record. Anyplace still requires a tap.
+                # A generic claim is insufficient for tap-free review of an Anyplace.
                 self.runtime.native_observations.clear(); self.runtime.native_sequences.clear()
                 if product == 91:
                     self.assertTrue(self.editor.preview_configuration(40001, 'ha')['recorded'])
                 else:
                     with self.assertRaisesRegex(ValueError, FRESH_OBSERVATION_REQUIRED):
                         self.editor.preview_configuration(40001, 'ha')
+
+    async def test_exact_anyplace_after_restart_still_needs_wake_and_test_tap(self):
+        detail = self.store.journals()[0]['detail']
+        identity = '0011223344551a000002000000000003'
+        detail.update(uuid=identity, uuid_hash=base.uuid_hash(bytes.fromhex(identity)))
+        self.store.db.execute('UPDATE journals SET detail=? WHERE id=?', (json.dumps(detail), self.claim))
+        await self.configure(self.editor.preview_configuration(40001, 'native', 261))
+        self.store.close()
+        self.store = base.Store(self.temp.name, base.KEY)
+        self.runtime = base.Runtime(self.store, base.KEY, self.transport, clock=lambda: self.now)
+        self.transport.runtime = self.runtime
+        self.runtime.mesh_ready = self.runtime.mqtt_ready = True
+        self.runtime.capabilities = {'anyplace_editor': True, 'inventory_complete': True}
+        self.runtime.session()
+        self.editor = base.DimmerEditor(self.runtime)
+        self.assertTrue(self.status()['review_from_record'])
+        preview = self.editor.preview_configuration(40001, 'ha')
+        self.assertTrue(preview['recorded'])
+        self.assertEqual(preview['baseline']['target'], 261)
+        before = len(self.transport.frames)
+        job = asyncio.create_task(self.submit(preview))
+        await asyncio.sleep(0)
+        self.assertEqual(self.editor.configuration.progress[40001], 'waiting_for_wake')
+        self.assertEqual(len(self.transport.frames), before)
+        self.transport.wake()
+        result = await job
+        self.assertEqual(len(self.transport.frames), before + 1)
+        self.assertTrue(result['accepted_observed_behavior'])
+        self.assertEqual(self.status()['mode'], 'ha')
+        self.transport.command(261)
+        self.now += 20000
+        with self.assertRaisesRegex(ValueError, FRESH_OBSERVATION_REQUIRED):
+            self.editor.preview_configuration(40001, 'native', 261)
 
     async def test_new_accessory_owns_first_ha_target_and_can_switch_back(self):
         self.as_model(91)

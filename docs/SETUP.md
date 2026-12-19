@@ -192,6 +192,16 @@ keeps its own network, adapter and browser-login settings. See [Backup & restore
 for the limits of older backups and the checks to perform after restore.
 Replacement-Pi recovery still needs a physical test.
 
+### Experimental lights
+
+On a mesh that already has a light, **Add devices** can offer a matching HALO
+lamp dimmer (90), light adapter (94), smart dimmer (97) or smart switch (167).
+Select it individually and check the physical label before pairing. These
+models support power and, except for the switch, brightness. The smart dimmer
+controls an attached load. The Accessory Dimmer (91) is a separate controller.
+Group programming, white temperature and native scene membership are unavailable
+for these four experimental models. Pairing and control need a physical test.
+
 ## Home Assistant
 
 In **Settings → Home Assistant over MQTT**, enter your existing broker, test the
@@ -237,8 +247,21 @@ uncertain writes are retained for read-only recovery and are not retried.
 ## Controller setup and recovery
 
 Open **Controllers** and select a wall control. Direct control works offline.
+To recall an existing scene with a wired or battery keypad, read the buttons,
+choose **Scene via bridge** and select a fully checked scene. Save and follow
+the prompts. The Pi must be running and connected to the mesh. See the
+[scene guide](SCENES.md) for limitations.
+
 Home Assistant control needs MQTT, sharing and an automation. Check for an
 existing automation before switching to direct control to avoid duplicate actions.
+
+For an **Anyplace dimmer**, review the group or Home Assistant assignment.
+Follow the live prompt to press the bottom Wake-Up button, then tap On once
+when asked. A matching command confirms the observed target. After a restart
+the bridge can use a verified local assignment for review. If a change was
+interrupted, open Operations before programming it again. For HA slider
+automations, use the absolute brightness event. Inferred direction events
+also carry the previous brightness and signed change.
 
 For a newly paired Accessory Dimmer choose **Choose what it controls**. For
 an existing assignment use **Change control mode or group**. Confirm the
@@ -266,6 +289,13 @@ A restart clears this history. The current relay can stop advertising while
 connected. Its last signal reading may be older than its latest mesh traffic.
 Response times begin at the bridge. An MQTT publish time measures the local
 publish call. Home Assistant may display the change later.
+
+For a scene, compare dispatch time with the first matching report and the gap
+until all members report the requested brightness and white temperature. To
+compare a group with its direct wall control, send the same brightness to the
+same group from each and let the lights report between commands. Diagnostics
+compares complete sets of readings for the same membership within one connection.
+Radio reports cannot tell you exactly when each lamp visibly changed.
 
 ## Removing lights, controllers, groups and scenes
 
@@ -377,8 +407,10 @@ For updates from the browser, enable the Pi updater once and open **Settings →
 Follow the [update and rollback procedure](INSTALL.md#update) using the Compose selection you installed. The running bridge stays available while the replacement images build.
 
 Before an update, download a full `.halobackup` from **Settings → Backup & restore**
-and keep it off the Pi with its password stored separately. Backups are manual;
-this build does not yet schedule or send them to remote storage.
+and keep it off the Pi with its password stored separately. You can also
+[schedule full backups](BACKUP.md#scheduled-backups) with optional encrypted
+copies to storage mounted on the Pi. Check **Settings → Open diagnostics**
+after restoring and review the schedule on the destination Pi.
 
 Named volumes are retained. Never use `docker compose down -v` or delete volumes
 to fix startup. Missing state or interrupted initialization is preserved and

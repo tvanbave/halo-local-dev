@@ -64,6 +64,34 @@ class AnyplaceHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.journals(), [])
         self.assertEqual(self.transport.frames, [])
 
+    async def test_anyplace_wake_prompt_belongs_to_one_running_job_and_session(self):
+        self.runtime.capabilities['anyplace_onboarding'] = True
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def waiting(owner, target):
+            owner.progress[target] = 'waiting_for_wake'
+            started.set()
+            await finish.wait()
+            return {'ready': True}
+        async def snapshot():
+            return await (await self.client.get('/api/status', headers=self.headers)).json()
+        with patch('avionmesh_pi.anyplace.AnyplaceOnboarding.setup', new=waiting):
+            response = await self.post('controller/setup', {'target': 40001})
+            accepted = await response.json()
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                status = await snapshot()
+                self.assertEqual(status['jobs']['40001']['progress'], {
+                    'job_id': accepted['job_id'], 'target': 40001, 'product_id': 81,
+                    'phase': 'waiting_for_wake', 'operation': 'anyplace_setup', 'instance': status['instance']})
+                self.runtime.session()
+                self.assertIsNone((await snapshot())['jobs']['40001']['progress'])
+            finally:
+                finish.set()
+            await asyncio.sleep(0)
+            finished = await snapshot()
+            self.assertIsNone(finished['jobs']['40001']['progress'])
+            self.assertNotIn('40001', finished['anyplace_progress'])
+
     async def test_explicit_setup_dispatches_only_anyplace_and_returns_correlated_job(self):
         self.runtime.capabilities['anyplace_onboarding'] = True
         with patch('avionmesh_pi.anyplace.AnyplaceOnboarding.setup',

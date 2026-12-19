@@ -8,7 +8,7 @@ import uuid
 from .bridge import Bridge, LIGHTS, load_devices
 from .association import uuid_hash
 from .protocol import integer, ping_command, ping_match
-from .identity import advertised_identity, paired_identity, ping_token
+from .identity import CATALOG_LOADS, advertised_identity, completed_catalog_claim, paired_identity, ping_token
 from .keypad_ownership import stored_tables
 from .errors import OperationNotStarted
 from .cloud_provenance import device_source, retain_cloud_devices
@@ -60,6 +60,8 @@ class Lifecycle:
         claim, device = claims[0], devices[0]
         detail = claim['detail']
         identity = detail.get('uuid')
+        if device['product_id'] in CATALOG_LOADS and not completed_catalog_claim(detail):
+            raise ValueError('A complete matching HALO load association is required for removal')
         try:
             raw = bytes.fromhex(identity) if isinstance(identity, str) and len(identity) == 32 else b''
         except ValueError:

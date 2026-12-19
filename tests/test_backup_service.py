@@ -61,9 +61,6 @@ class RestoreServiceShutdownTests(unittest.IsolatedAsyncioTestCase):
                     if block_disconnect:await asyncio.Event().wait()
                     if fail_disconnect:raise RuntimeError('synthetic private transport failure')
                     events.append(('bluetooth_closed',self.number))
-            class Manager:
-                def __init__(self,runtime,config,restart):self.restart=restart
-                def clear(self):pass
             class Runner:
                 def __init__(self,*args,**kwargs):self.number=len(stores)
                 async def setup(self):pass
@@ -81,7 +78,7 @@ class RestoreServiceShutdownTests(unittest.IsolatedAsyncioTestCase):
                 events.append(('install',1));return current
             with patch('avionmesh_pi.service.Store',TrackedStore),patch('avionmesh_pi.service.Runtime',TrackedRuntime), \
                  patch('avionmesh_pi.service.MqttSettings',Settings),patch('avionmesh_pi.service.BlueZTransport',Transport), \
-                 patch('avionmesh_pi.backup_manager.BackupManager',Manager),patch('avionmesh_pi.backup_manager.finish_restore',side_effect=finish) as apply, \
+                 patch('avionmesh_pi.backup_manager.finish_restore',side_effect=finish) as apply, \
                  patch('aiohttp.web.AppRunner',Runner),patch('aiohttp.web.TCPSite',Site), \
                  patch('avionmesh_pi.service.SHUTDOWN_TIMEOUTS',{'http':1,'workers':1,'mqtt':1,'bluetooth':.03}):
                 if fail_disconnect or block_disconnect:

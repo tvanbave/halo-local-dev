@@ -181,10 +181,17 @@ class Store:
             if changed != 1:
                 raise ValueError("Transaction state changed; refusing dispatch")
 
-    def journals(self, pending=False):
-        rows = self.db.execute("SELECT id,kind,target,status,detail FROM journals ORDER BY rowid").fetchall()
+    def journals(self, pending=False, *, kind=None):
+        # Do not pull the complete programming history across the SQLite boundary
+        # for every admission check. Keep row order and all three recovery states.
+        query = "SELECT id,kind,target,status,detail FROM journals WHERE 1"
+        if pending:
+            query += " AND status IN ('prepared','attempted','uncertain')"
+        if kind is not None:
+            query += " AND kind=?"
+        rows = self.db.execute(query + " ORDER BY rowid", () if kind is None else (kind,))
         return [dict(id=i, kind=k, target=t, status=s, detail=json.loads(d))
-                for i, k, t, s, d in rows if not pending or s in ("prepared", "attempted", "uncertain")]
+                for i, k, t, s, d in rows]
 
     def save_binding(self, target, snapshot):
         self.db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,1)", (target, json.dumps(snapshot)))

@@ -52,6 +52,7 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   s.handlers['GET /api/settings/relay']=({send})=>send({candidates:[{address:'02:00:00:00:00:01',name:'Theatre 1'}]});
   await p.evaluate(()=>{
     Object.assign(S.status,{mesh_ready:true,mqtt_enabled:true,mqtt_ready:true,
+      sequence_history:{admission_mode:'backup_compatible_restore'},
       relay_health:{watching:'02:00:00:00:00:01',uptime_ms:7200000,connected_ms:96000,quiet_for_ms:3000,failures:2,
         history:[{address:'02:00:00:00:00:01',ended_at:1700000000,duration_ms:45000,reason:'silent',frames:77}]},
       mqtt_metrics:{connected_ms:8000,counters:{command_failed:2}},command_timings:{recent:[{id:1,target:40001,
@@ -61,6 +62,14 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   await p.getByRole('heading',{name:'Diagnostics'}).waitFor();
   await p.waitForFunction(()=>document.querySelector('#main').innerText.includes('Theatre 1'));
   const text=await p.locator('#main').innerText();
+  assert(text.includes('After restoring a backup')&&text.includes('Fresh light readings'));
+  assert(await p.evaluate(()=>{
+    S.status.backup_schedule_problem=true;
+    const warning=attentionItems().some(i=>i.t==='Check scheduled backups');
+    S.status.backup_schedule_problem=false;
+    S.status.sequence_history={};
+    return warning&&!attentionItems().some(i=>i.t==='Check scheduled backups')&&!viewDiagnostics().includes('After restoring a backup');
+  }));
   for(const value of ['2 h 0 min','1 min 36 s','8 s','Stopped responding','77 messages received'])assert(text.includes(value),value);
   await p.locator('.command-timings summary').click();
   assert((await p.locator('#main').innerText()).includes('123 ms'));

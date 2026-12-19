@@ -106,6 +106,30 @@ class DiscoveryContractTests(unittest.TestCase):
             if message['topic'] in metadata:
                 self.assertEqual(message['payload'], '')
 
+    def test_anyplace_slider_metadata_and_wake_boundaries(self):
+        output = []
+        self.runtime.mesh_ready = self.runtime.mqtt_ready = True
+        self.runtime.session()
+        self.runtime.sink = output.append
+        def emit(seq, level):
+            payload = (bytes.fromhex('0b1c0000000000') if level is None else
+                       bytes([0, 10, 1, 35, 0, level, 0, 0, 0, 0]))
+            self.runtime.observe(encrypt_mcp(bytes.fromhex('008073') + payload, KEY, seq, 40081), 10)
+        for seq, level in [(1, 32), (2, 128), (2, 128), (3, None), (4, 80), (5, 31)]:
+            emit(seq, level)
+        moves = [m for m in output if m['topic'].endswith(('/input/raise', '/input/lower'))]
+        self.assertEqual([(m['payload']['action'], m['payload']['direction_source'],
+                           m['payload']['previous_brightness'], m['payload']['brightness_change'])
+                          for m in moves], [('raise', 'absolute_brightness_stream', 32, 96),
+                                            ('lower', 'absolute_brightness_stream', 80, -49)])
+        self.assertTrue(all(not m['retain'] for m in moves))
+        self.assertEqual([m['payload']['brightness_pct'] for m in output if m['topic'].endswith('/input/brightness')],
+                         [13, 50, 31, 12])
+        self.runtime.session()
+        output.clear()
+        emit(6, 150)
+        self.assertFalse(any(m['topic'].endswith('/input/raise') for m in output))
+
     def test_named_runtime_payload_and_endpoint_brightness_are_not_retained(self):
         output = []
         self.runtime.mesh_ready = self.runtime.mqtt_ready = True

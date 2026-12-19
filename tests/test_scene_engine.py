@@ -93,6 +93,17 @@ class SceneEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.r.tables[(40002,1)]['brightness'],'40000000')
         self.assertTrue(all(f[8]&31==3 for f in self.writes()))
 
+    async def test_stale_keypad_scene_records_still_reserve_both_reference_fields(self):
+        self.store.save_binding(40003, {'slots': [
+            {'target': 1, 'flags': 32, 'level': 2},
+            {'target': 300, 'flags': 8, 'level': 3}]})
+        self.store.invalidate_bindings()
+        self.assertFalse(self.store.bindings())
+        result = await self.engine.create('Spare', [self.members[0]])
+        self.assertEqual(result['scene']['reference'], 3)
+        self.assertTrue(self.writes())
+        self.assertTrue(all(frame[8] & 31 == 3 for frame in self.writes()))
+
     async def test_intent_precedes_each_write_and_uncertain_never_replayed(self):
         def journal_before_write(frame):
             if frame[3] not in (2,5):return

@@ -28,7 +28,7 @@ from .membership import Membership
 from .rooms import Rooms
 from .controller_workflow import controller_workflows
 from .ha_readiness import assess as assess_ha
-from .identity import examine
+from .identity import CATALOG_LOADS, PAIRABLE_MODELS, examine
 from .dimmer import DimmerEditor
 from .dimmer_control import FRESH_OBSERVATION_REQUIRED, REVIEW_TAP_WAIT_MS, review_refusal
 from .errors import OperationNotStarted
@@ -52,13 +52,17 @@ _WEB_ASSETS = {'/ui.css': ('ui.css', 'text/css'), '/ui.js': ('ui.js', 'text/java
                '/settings.js': ('settings.js', 'text/javascript'), '/ops.js': ('ops.js', 'text/javascript'), '/backup.js': ('backup.js', 'text/javascript')}
 # Existing ordinary-claim models offered by the redesigned page. Controller
 # configuration remains separately gated; pairing never implicitly sets it up.
-PAIRABLE_TYPES = (93, 134, 127, 126, 91, 81)
+PAIRABLE_TYPES = PAIRABLE_MODELS
 ROOM_NAME_LIMIT = 40
 ROOM_LIMIT = 64
 
 
 class _JobKeypadProgress(dict):
     """Associate each display phase with its actual writer and radio session."""
+    product = 126
+    operations = ('keypad_read', 'keypad_save', 'keypad_setup', 'keypad_recovery')
+    phases = ('cooldown', 'waiting_for_wake', 'settling', 'reading', 'verified', 'needs_review')
+
     def __init__(self, runtime):
         super().__init__()
         self.runtime, self.owners = runtime, {}
@@ -69,26 +73,25 @@ class _JobKeypadProgress(dict):
 
     def for_job(self, target, job, task, operation, instance):
         if (job.get('state') != 'running' or task is None or task.done()
-                or operation not in ('keypad_read', 'keypad_save', 'keypad_setup', 'keypad_recovery')
+                or operation not in self.operations
                 or self.owners.get(target) != (task, self.runtime.generation)
                 or not self.runtime.mesh_ready or not self.runtime.transport.ready
-                or self.get(target) not in ('cooldown', 'waiting_for_wake', 'settling', 'reading', 'verified', 'needs_review')):
+                or self.get(target) not in self.phases):
             return None
         return {'phase': self[target], 'job_id': job['id'], 'target': target,
-                'product_id': 126, 'operation': operation, 'instance': instance}
+                'product_id': self.product, 'operation': operation, 'instance': instance}
 
 
 class _JobAccessoryProgress(_JobKeypadProgress):
-    """Only the actual running Accessory setup/recovery may request input."""
-    def for_job(self, target, job, task, operation, instance):
-        if (job.get('state') != 'running' or task is None or task.done()
-                or operation not in ('accessory_setup', 'accessory_native_setup', 'accessory_recovery')
-                or self.owners.get(target) != (task, self.runtime.generation)
-                or not self.runtime.mesh_ready or not self.runtime.transport.ready
-                or self.get(target) not in ('preparing', 'writing', 'awaiting_input', 'observed')):
-            return None
-        return {'phase': self[target], 'job_id': job['id'], 'target': target,
-                'product_id': 91, 'operation': operation, 'instance': instance}
+    product = 91
+    operations = ('accessory_setup', 'accessory_native_setup', 'accessory_recovery')
+    phases = ('preparing', 'writing', 'awaiting_input', 'observed')
+
+
+class _JobAnyplaceProgress(_JobKeypadProgress):
+    product = 81
+    operations = ('anyplace_setup', 'anyplace_control', 'anyplace_recovery')
+    phases = ('waiting_for_wake', 'observing', 'checking_target')
 
 
 def _clean_room(value):
@@ -142,6 +145,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
     membership = Membership(runtime)
     rooms = Rooms(runtime)
     dimmer = DimmerEditor(runtime)
+    anyplace.progress = dimmer.configuration.progress = _JobAnyplaceProgress(runtime)
     cloud = CloudSync(runtime)
     cloud_import = cloud_import or CloudImport(runtime)
     jobs = {}
@@ -165,7 +169,9 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
                 or runtime.diagnostics.active())
 
     def update_busy(*, own_request=False):
-        return bridge_busy(own_request=own_request) or bool(runtime.store.journals(pending=True))
+        schedule = getattr(getattr(runtime, 'backup_manager', None), 'schedule', None)
+        return (bridge_busy(own_request=own_request) or bool(runtime.store.journals(pending=True))
+                or bool(schedule and schedule.running))
 
     updates = BridgeUpdates(runtime, update_busy)
 
@@ -485,6 +491,9 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
                     job_operations.get(target), instance)
                 if job['progress'] is not None and target in job_transactions:
                     job['progress']['transaction'] = job_transactions[target]
+            elif device is not None and device.product_id == 81:
+                job['progress'] = anyplace.progress.for_job(target, job, jobs.get(target),
+                    job_operations.get(target), instance)
             elif (device is not None and device.product_id == 91
                     and job_operations.get(target) in ('accessory_setup', 'accessory_native_setup', 'accessory_recovery')):
                 job['progress'] = accessory.progress.for_job(target, job, jobs.get(target),
@@ -493,9 +502,14 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
 
     def status_snapshot():
         status = runtime.status()
+        schedule = getattr(getattr(runtime, 'backup_manager', None), 'schedule', None)
+        status['backup_schedule_problem'] = bool(schedule and schedule.status()['error'])
         bootstrap = status.get('bootstrap', {})
         direct_first = bootstrap.get('needs_first_claim') and not bootstrap.get('automatic')
-        status['pairing'] = {'models': [93] if direct_first else list(PAIRABLE_TYPES),
+        allow_loads = not bootstrap.get('needs_first_claim') and any(
+            d.product_id in LIGHTS for d in runtime.core.devices.values())
+        models = [m for m in PAIRABLE_TYPES if allow_loads or m not in CATALOG_LOADS]
+        status['pairing'] = {'models': [93] if direct_first else models,
                              'attempts_remaining': commissioning.remaining_claims()}
         return dict(status,keypad_progress=dict(keypad.progress),keypad_saves=dict(keypad.saves),
                     anyplace_progress=dict(anyplace.progress),claim_progress=dict(commissioning.progress),jobs=job_snapshot(),
@@ -735,7 +749,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             result['setup_job'] = await start_job(result['device_id'],
                 lambda: anyplace.setup(result['device_id']) if data['product_id']==81
                 else accessory.setup(result['device_id']) if data['product_id']==91
-                else onboarding.setup(result['device_id']), operation='accessory_setup' if data['product_id']==91 else 'keypad_setup')
+                else onboarding.setup(result['device_id']), operation={81:'anyplace_setup',91:'accessory_setup'}.get(data['product_id'], 'keypad_setup'))
         return web.json_response(result)
 
     async def claim_batch(request):
@@ -815,6 +829,9 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             finally:
                 if operation in ('accessory_setup', 'accessory_native_setup', 'accessory_recovery'):
                     accessory.progress.pop(target, None)
+                elif operation in _JobAnyplaceProgress.operations:
+                    anyplace.progress.pop(target, None)
+                    anyplace.progress.owners.pop(target, None)
         jobs[target] = asyncio.create_task(run())
         # Enter the child's reservation while this HTTP request still owns its
         # reservation. This leaves no scheduling gap for a new background read.
@@ -830,7 +847,9 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
         flag = 'anyplace_editor' if runtime.core.devices[data['target']].product_id == 81 else 'dimmer_editor'
         if not runtime.capabilities.get(flag):
             return web.json_response({'error':flag+'_disabled'},status=501)
-        return web.json_response(await start_job(data['target'],lambda:dimmer.assign(data['target'],data['group'],expected_baseline=data.get('baseline'))),status=202)
+        return web.json_response(await start_job(data['target'],
+            lambda: dimmer.assign(data['target'], data['group'], expected_baseline=data.get('baseline')),
+            operation='anyplace_control' if flag == 'anyplace_editor' else None), status=202)
 
     def dimmer_configuration_request(data, *, reviewed=False):
         fields = {'target', 'mode'} | ({'baseline', 'revision'} if reviewed else set())
@@ -894,7 +913,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             raise OperationNotStarted('inventory_changed')
         return web.json_response(await start_job(data['target'], lambda: dimmer.configure(
             data['target'], data['mode'], data.get('group'), expected_baseline=data['baseline'],
-            expected_revision=data['revision'])), status=202)
+            expected_revision=data['revision']), operation='anyplace_control' if flag == 'anyplace_editor' else None), status=202)
 
     async def accept_dimmer(request):
         data = await request.json()
@@ -915,7 +934,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             return web.json_response({'error':'controller_setup_disabled'},status=501)
         return web.json_response(await start_job(target,lambda: anyplace.setup(target) if device.product_id==81
             else accessory.setup(target) if device.product_id==91 else onboarding.setup(target),
-            operation='accessory_setup' if device.product_id==91 else 'keypad_setup'),status=202)
+            operation={81:'anyplace_setup',91:'accessory_setup'}.get(device.product_id, 'keypad_setup')),status=202)
 
     async def setup_native_controller(request):
         data = await request.json()
@@ -1273,7 +1292,8 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             return web.json_response(await start_job(journal['target'],lambda:
                 onboarding.resume(identifier) if kind=='keypad_setup' else dimmer.reconcile(identifier) if kind=='dimmer_edit'
                 else anyplace.reconcile(identifier) if kind=='anyplace_setup' else accessory.reconcile(identifier),
-                operation='keypad_setup' if kind=='keypad_setup' else 'accessory_recovery' if kind in ('accessory_setup','accessory_native_setup') else None,
+                operation='keypad_setup' if kind=='keypad_setup' else 'accessory_recovery' if kind in ('accessory_setup','accessory_native_setup')
+                    else 'anyplace_recovery' if kind == 'anyplace_setup' or journal['detail'].get('product_id') == 81 else None,
                 transaction=identifier if kind=='keypad_setup' else None),status=202)
         return web.json_response(await keypad.reconcile(identifier))
 
@@ -1291,6 +1311,11 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             if not header or not authorized(header, private_text(manager.config['api_token_file'])):
                 return backup_owner_refused()
         data = await request.json()
+        if action in ('schedule', 'run', 'download'):
+            if not isinstance(data, dict):
+                raise ValueError('Invalid schedule request')
+            method = manager.schedule.configure if action == 'schedule' else getattr(manager.schedule, action)
+            return web.json_response(await method(data))
         return web.json_response(await getattr(manager, action)(data))
 
     async def relay_settings(request):
@@ -1363,7 +1388,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
     app.add_routes([web.get("/", home), web.get("/classic", classic), web.get("/ui.css", web_asset), web.get("/ui.js", web_asset),
         web.get('/settings.js', web_asset), web.get('/ops.js', web_asset), web.get('/backup.js', web_asset),
         web.get('/api/backup/{action:status}', backup_action),
-        web.post('/api/backup/{action:create|preview|restore}', backup_action),
+        web.post('/api/backup/{action:create|preview|restore|schedule|run|download}', backup_action),
         web.get("/api/scenes", scenes_view), web.post("/api/scenes/{action:create|edit|remove|activate|activate-keypad-test|activate-quiet-test|recover|resume|verify|exposure|set-aside|forget}", scenes_action),
         web.get("/api/capabilities", capabilities), web.post("/api/device-rooms", set_device_rooms),
         web.get('/api/settings/relay', relay_settings), web.post('/api/settings/relay', relay_settings),

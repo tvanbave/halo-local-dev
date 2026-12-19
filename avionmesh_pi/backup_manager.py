@@ -306,6 +306,9 @@ class BackupManager:
         saved_access = (config or {}).get('trusted_lan_backups') is True
         self.trusted_lan_backups = trusted_lan_backup_access(default=fresh_setup or saved_access)
         self.lock = asyncio.Lock(); self.review = None; self.expiry = None
+        if runtime is not None:
+            from .backup_schedule import BackupSchedule
+            self.schedule = BackupSchedule(self)
 
     def clear(self):
         self.review = None
@@ -323,7 +326,7 @@ class BackupManager:
                 controllers=sum(d['product_id'] in CONTROLLERS for d in inventory['devices']),
                 groups=sum(not g['protected'] for g in inventory['groups']),
                 scenes=len(self.runtime.store.get('native_scenes_v1', []))),
-            last_backup=self.runtime.store.get('installation_last_backup'))
+            last_backup=self.runtime.store.get('installation_last_backup'), schedule=self.schedule.status())
 
     async def capture(self):
         if self.runtime is None:
@@ -341,22 +344,25 @@ class BackupManager:
             finally:
                 self.runtime.operation.release()
 
+    async def full_archive(self, password, plain):
+        """Build and read back a full portable archive under the caller's backup lock."""
+        database, settings = await self.capture()
+        if database is None:
+            fail('backup_unavailable', 'There is no installation to back up yet.')
+        # Restores keep the destination owner credential. A portable copy
+        # must not grant future administrative access to this source Pi.
+        if self.trusted_lan_backups:
+            settings = dict(settings, api_token=secrets.token_urlsafe(32))
+        archive = await asyncio.to_thread(encode_backup, database, settings, password, unencrypted=plain)
+        return archive, await asyncio.to_thread(decode_backup, archive, password)
+
     async def create(self, data):
         plain = (self.trusted_lan_backups and isinstance(data, dict) and set(data) == {'unencrypted'}
                  and data['unencrypted'] is True)
         if not plain and (not isinstance(data, dict) or set(data) != {'password'}):
             fail('invalid_request', 'Enter a backup password.', 400)
         async with self.lock:
-            database, settings = await self.capture()
-            if database is None:
-                fail('backup_unavailable', 'There is no installation to back up yet.')
-            if self.trusted_lan_backups:
-                # Restores keep the destination owner credential. A portable copy
-                # must not grant future administrative access to this source Pi.
-                settings = dict(settings, api_token=secrets.token_urlsafe(32))
-            password = data.get('password')
-            archive = await asyncio.to_thread(encode_backup, database, settings, password, unencrypted=plain)
-            decoded = await asyncio.to_thread(decode_backup, archive, password)
+            archive, decoded = await self.full_archive(data.get('password'), plain)
             summary = decoded['summary']
             self.runtime.store.set('installation_last_backup', dict(created_at=decoded['created_at'], version=__version__))
             return dict(filename='halo-local-' + decoded['created_at'].replace(':', '-') + '.halobackup',

@@ -5,21 +5,29 @@ scan so the owner can wake them. No stop point leaves a pairing with no action.
 """
 import asyncio
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
 import test_anyplace_public_key_retirement as dev90
 from test_association import Peer
 from avionmesh_pi.association import open_envelope, uuid_hash
-from avionmesh_pi.commissioning import Commissioning
+from avionmesh_pi.bootstrap import relay_lights
+from avionmesh_pi.commissioning import ClaimValidationError, Commissioning
 from avionmesh_pi.identity import (BATTERY_MODELS, PAIRABLE_MODELS, claim_identity_consistent, no_key_claim_profile,
                                    owner_reset_claim_profile)
-from avionmesh_pi.lifecycle import Lifecycle
+from avionmesh_pi.lifecycle import Lifecycle, reload_inventory
+from avionmesh_pi.identity import CATALOG_LOADS
+from avionmesh_pi.membership import Membership
+from avionmesh_pi.rooms import Rooms
+from avionmesh_pi.scene_engine import SceneEngine
 from avionmesh_pi.management import recovery_advice
 
 # Synthetic UUIDs: byte 6 is the advertised vendor and bytes 8-9 the product.
 UUIDS = {93: '55443322110014000004000000000001', 134: '5544332211001400000a000000000002',
          127: '5544332211001a000004000000000003', 91: '55443322110014000007000000000004',
+         90: '55443322110014000005000000000007', 94: '55443322110014000008000000000008',
+         97: '55443322110014000006000000000009', 167: '5544332211001400001300000000000a',
          81: '5544332211001a000002000000000005', 126: '5544332211001a000003000000000006'}
 # Association frame state in the synthetic peer -> (phase, submissions).
 STOPS = {4: ('public_key', 4), 6: ('confirm', 8), 8: ('random', 9), 10: ('device_id', 10)}
@@ -101,7 +109,88 @@ class EveryModelRetirementTests(unittest.IsolatedAsyncioTestCase):
         self.transport.ads = [identity]
         self.transport.peers = {self.fingerprint: Peer()}
 
+    def add_mesh_light(self):
+        self.store.import_inventory({'devices': [
+            {'device_id': 40001, 'product_id': 93, 'name': 'Synthetic relay', 'exposed': False}], 'groups': []})
+        reload_inventory(self.runtime)
+
+    async def test_catalog_pairing_requires_a_matching_load_on_an_existing_mesh(self):
+        for model in CATALOG_LOADS:
+            self.use(model)
+            await self.claims.discover()
+            before = len(self.transport.frames)
+            with self.assertRaisesRegex(ClaimValidationError, 'establish the mesh'):
+                await self.claims.claim(self.identity, 'Load', model, inventory_complete=True)
+            self.assertEqual(before, len(self.transport.frames))
+        self.add_mesh_light()
+        for advertised, model, setup in ((97, 91, False), (91, 97, False), (97, 97, True),
+                                         (126, 94, False), (90, 167, False)):
+            self.use(advertised)
+            await self.claims.discover()
+            before = len(self.transport.frames)
+            with self.assertRaisesRegex(ClaimValidationError, 'catalog model'):
+                await self.claims.claim(self.identity, 'Load', model, inventory_complete=True, setup_requested=setup)
+            self.assertEqual(before, len(self.transport.frames))
+        self.assertFalse(self.store.journals())
+
+    async def test_catalog_pairing_verifies_the_mesh_without_programming_the_load(self):
+        self.add_mesh_light()
+        for model in CATALOG_LOADS:
+            with self.subTest(model=model):
+                self.use(model)
+                await self.claims.discover()
+                result = await self.claims.claim(self.identity, 'Load', model, inventory_complete=True)
+                self.assertTrue(result['associated'])
+                device = self.runtime.core.devices[result['device_id']]
+                self.assertEqual(device.product_id, model)
+                self.assertFalse(device.exposed)
+                self.assertFalse(self.store.inventory()['groups'])
+                self.assertEqual({r['kind'] for r in self.store.journals()}, {'claim'})
+
+    async def test_catalog_loads_reject_unqualified_writes_and_require_exact_removal_proof(self):
+        self.add_mesh_light()
+        data = self.store.inventory()
+        data['groups'].append({'group_id': 291, 'name': 'Test', 'members': [40001], 'protected': False, 'exposed': False})
+        self.store.set('inventory', data)
+        reload_inventory(self.runtime)
+        lifecycle = Lifecycle(self.runtime, self.claims)
+        for model in CATALOG_LOADS:
+            with self.subTest(model=model):
+                self.use(model)
+                await self.claims.discover()
+                result = await self.claims.claim(self.identity, 'Load', model, inventory_complete=True)
+                target = result['device_id']
+                before = len(self.transport.frames)
+                room_row = next(light for light in Rooms(self.runtime).overview()['lights'] if light['target'] == target)
+                self.assertFalse(room_row['eligible'])
+                for verified in (True, False):
+                    self.runtime.capabilities.update(group_membership=True, group_membership_readback=verified)
+                    with self.assertRaises(ValueError):
+                        await Membership(self.runtime).change(target, 291, True)
+                with self.assertRaisesRegex(ValueError, 'colour lights only'):
+                    await SceneEngine(self.runtime).create('Test', [{'target': target, 'brightness': 127, 'kelvin': 3000}])
+                self.assertTrue(relay_lights(self.store))
+                claim = next(j for j in self.store.journals() if j['target'] == target and j['kind'] == 'claim')
+                def replace_detail(detail):
+                    self.store.db.execute('UPDATE journals SET detail=? WHERE id=?', (json.dumps(detail), claim['id']))
+                for change in ({'association_complete': False}, {'submissions_accepted': 11},
+                               {'uuid': UUIDS[91], 'uuid_hash': uuid_hash(bytes.fromhex(UUIDS[91]))}):
+                    replace_detail(dict(claim['detail'], **change))
+                    self.assertFalse(relay_lights(self.store))
+                    with self.assertRaisesRegex(ValueError, 'matching HALO load'):
+                        await lifecycle.remove(target)
+                replace_detail(claim['detail'])
+                self.assertEqual(len(self.transport.frames), before)
+                review = lifecycle.preview_remove(target)
+                removed = await lifecycle.remove_and_verify(target, expected_revision=review['revision'])
+                self.assertTrue(removed['removed'])
+                self.assertEqual(removed['verification'], 'verified')
+                self.assertNotIn(target, self.runtime.core.devices)
+                self.assertFalse(relay_lights(self.store))
+
     async def stop_at(self, product, state):
+        if product in CATALOG_LOADS and not self.runtime.core.devices:
+            self.add_mesh_light()
         self.use(product)
         await self.claims.discover()
         send = self.transport.send; wait_for = asyncio.wait_for

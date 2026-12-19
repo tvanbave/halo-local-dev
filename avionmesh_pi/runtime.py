@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from .bridge import Bridge, CONTROLLERS, LIGHTS, COLOR_LIGHTS, load_devices
 from .controllers import binding_status, named_inputs
+from .keypad_scenes import KeypadScenes, slot_scene
 from .diagnostics import Diagnostics
 from .dimmer_control import confirm_legacy_direct_tap
 from .relay_identity import RelayIdentity
@@ -123,6 +124,7 @@ class Runtime:
         self.command_timings = CommandTimings(self.clock, self.core.prefix)
         from .scene_engine import SceneEngine
         self.scene_engine = SceneEngine(self)
+        self.keypad_scenes = KeypadScenes(self)
 
     def emit(self, messages):
         if self.availability_hold_until is not None:
@@ -244,6 +246,7 @@ class Runtime:
         self.native_sequences.clear()
         self._feedback_sequences.clear()
         self.controller_events.clear()
+        self.keypad_scenes.last.clear()
         self.controller_since = self.clock() if self.mesh_ready and self.transport.ready else None
         self.local_light_states.clear()
         connection = self.core.connection(self.mesh_ready and self.mqtt_ready, self.clock())
@@ -565,10 +568,16 @@ class Runtime:
         local_source = (device is not None and device.product_id == 91
                         and device.device_id in self.core.controllers.local_modes)
         had_baseline = packet.crypto_source in self.core.controllers.baselines
+        scene_input = False
         def accepted_controller(event, when):
+            nonlocal scene_input
             self.controller_events[event['source']] = (event, when)
+            if device and device.product_id in (126, 127):
+                scene_input = self.keypad_scenes.observe(packet, event, when, duplicate_reply)
         messages = self.core.receive(frame, received_ms, now,
             controller_since=self.controller_since, controller_observer=accepted_controller)
+        if scene_input:
+            return  # This private target belongs exclusively to a bridge scene.
         if device and device.product_id in LIGHTS and any(m['topic'].endswith('/state') for m in messages):
             # Local observations continued during a broker outage. Normal live
             # reports must use that same newest-field view as reconnect snapshots.
@@ -587,6 +596,13 @@ class Runtime:
                     named = dict(payload, event_type=kind, action=name)
                     if name == 'brightness':
                         named['brightness_pct'] = (payload['brightness'] * 100 + 127) // 255
+                    elif (product in (81, 91) and name in ('raise', 'lower') and name == payload.get('direction')
+                          and 'brightness' in payload and 'delta' in payload):
+                        # Match ESP action metadata only for inferred absolute moves.
+                        named.update(direction_source='local_level_change' if payload.get('input_mode') == 'local_level_reports'
+                                     else 'absolute_brightness_stream',
+                                     previous_brightness=payload['brightness'] - payload['delta'],
+                                     brightness_change=payload['delta'])
                     self.emit([self.core.intent(f"{self.core.prefix}/controller/{payload['source']}/input/{name}", named)])
         if self.mqtt_ready and (light_observed or any(m["topic"].endswith("/state") for m in messages)):
             self.publish_groups()
@@ -1206,6 +1222,8 @@ class Runtime:
                     payload["availability"].append({"topic": topic + "/availability"})
                     slot = int(name[-1])
                     status, row = binding_status(self.core.controllers.mapping_for_events(d.device_id), slot)
+                    if row and slot_scene(self.store, d.device_id, slot, row['target']):
+                        status = 'scene_via_bridge'
                     ready = ready and status in ('ready', 'cached')
                     messages.append(self.core.intent(topic + "/availability", "online" if ready else "offline", True))
                     payload['json_attributes_topic'] = topic + '/mapping'

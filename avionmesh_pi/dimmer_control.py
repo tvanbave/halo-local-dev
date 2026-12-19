@@ -1,6 +1,6 @@
 """Reviewed dimmer mode changes, with permanent private-target ownership.
 
-Only an authenticated current native command supplies the original destination.
+Use authenticated native commands or this local dimmer's verified assignment.
 No stored assignment read, clear, setter retry, or automatic rollback is implied.
 """
 import asyncio
@@ -13,6 +13,7 @@ from .association import uuid_hash
 from .bridge import LIGHTS
 from .cloud_provenance import device_source
 from .errors import OperationNotStarted
+from .identity import claim_identity_consistent
 from .keypad_ownership import stored_tables
 from .lifecycle import reload_inventory, publication_failed
 from .protocol import Packet, decode_controller, integer
@@ -425,6 +426,14 @@ def dimmer_control_status(target, product_id, journals, groups, *, retired_claim
             result.update(reason='destination_removed', group=group, mode=mode)
             return result
     result.update(state='configured', configured=True, mode=mode, group=group, transaction=latest['id'])
+    if product_id == 81:
+        # Only an exact locally paired Anyplace and a tap verified after its
+        # own wake can stand in for a pre-review tap on a later connection.
+        uuid = identity.get('claim_receipt', {}).get('detail', {}).get('uuid')
+        wake = d.get('wake', {}).get('sequence')
+        if (isinstance(uuid, str) and claim_identity_consistent(uuid, 81)
+                and _forward(wake, None) and _forward(_evidence(d).get('sequence'), wake)):
+            result['review_from_record'] = True
     if direct:
         result['direct_light'] = True
     result.pop('reason', None)
@@ -491,6 +500,7 @@ class ManagedDimmerConfiguration:
         self.editor, self.runtime = editor, editor.runtime
         self._unassigned_reviews = {}
         self._recorded_reviews = {}
+        self.progress = {}
 
     def _never_configured(self, target, identity):
         """True only for a dimmer this bridge paired itself and has never seen or set a destination for.
@@ -524,12 +534,12 @@ class ManagedDimmerConfiguration:
     def _recorded_baseline(self, target, product, identity, latest, *, exclude=None):
         """The current destination from this bridge's own accepted record, so review needs no tap.
 
-        Accessory dimmers only (Anyplace dimmers wake with a press anyway), never imported ones,
+        Only local dimmers with verified evidence, never imported ones,
         and never when the dimmer was heard sending somewhere else after that record. One window
         per dimmer keeps review and confirm on the same baseline. Returns (before, stamp) or None.
         """
         r = self.runtime
-        if product != 91 or 'cloud_source' in identity:
+        if product not in (81, 91) or 'cloud_source' in identity:
             self._recorded_reviews.pop(target, None)
             return None
         inventory = r.store.inventory()
@@ -545,6 +555,11 @@ class ManagedDimmerConfiguration:
         if record is not None and record['status'] != 'verified':
             record = None
         recorded = _evidence(record['detail']).get('sequence') if record else None
+        if product == 81 and (not status.get('review_from_record')
+                or latest is not None and latest[0].get('target') != group
+                or r.native_sequences.get(target) != (latest[0].get('sequence') if latest else None)):
+            self._recorded_reviews.pop(target, None)
+            return None
         if type(group) is not int or not _forward(recorded, None):
             self._recorded_reviews.pop(target, None)
             return None
@@ -854,7 +869,11 @@ class ManagedDimmerConfiguration:
                 wake_at, floor = None, plan['before']['sequence']
                 if plan['product_id'] == 81:
                     baseline = (plan['before'], plan['baseline']['observed_ms'])
-                    wake_at = await self.editor.wait_wake(target, baseline, generation, timeout)
+                    window = UNASSIGNED_REVIEW_MS if (plan.get('recorded_baseline') or
+                        plan['baseline']['target'] == UNASSIGNED_TARGET) else 15000
+                    remaining = (window - (r.clock() - baseline[1])) / 1000
+                    self.progress[target] = 'waiting_for_wake'
+                    wake_at = await self.editor.wait_wake(target, baseline, generation, min(timeout, remaining))
                     floor = self.editor.wake_sequences[target][1]
                     detail['wake'] = {'sequence': floor, 'received_ms': wake_at}
                     self.editor.save(identifier, detail, 'prepared')
@@ -899,6 +918,8 @@ class ManagedDimmerConfiguration:
                     nonlocal dispatched
                     validate()
                     dispatched = True
+                    if plan['product_id'] == 81:
+                        self.progress[target] = 'observing'
                 command = (target.to_bytes(2, 'little') + b'\x73\0\x1b\0\0' + bytes([token])
                            + plan['reservation']['group_id'].to_bytes(2, 'big')
                            + bytes([setter_flag(plan['reservation'])]) + b'\0\0')
@@ -961,7 +982,9 @@ class ManagedDimmerConfiguration:
                 floor = latest
             if detail['product_id'] == 81:
                 baseline = ({'sequence': floor}, r.clock())
-                await self.editor.wait_wake(target, baseline, generation, timeout)
+                self.progress[target] = 'waiting_for_wake'
+                await self.editor.wait_wake(target, baseline, generation, min(timeout, 60))
+                self.progress[target] = 'observing'
                 floor = self.editor.wake_sequences[target][1]
             observed = await self._observe(target, detail['product_id'], detail['reservation']['group_id'],
                                            floor, generation, deadline)

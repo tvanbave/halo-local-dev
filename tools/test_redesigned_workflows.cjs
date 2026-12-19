@@ -601,6 +601,8 @@ function fixture() {
     assert(await p.getByRole('button',{name:'Set up unused buttons for HA',exact:true}).isDisabled());
     await p.evaluate(()=>openBatterySetup(40003));assert(!s.calls.some(c=>c.path==='/api/controller/setup'));
     assert(await p.getByText(/Read the buttons to choose Direct group, Home Assistant or Unused/).isVisible());
+    await p.evaluate(()=>{S.caps.features.scenes=true; openDrawer('device',40003);});
+    await p.getByText(/Read the buttons to choose Direct group, Home Assistant, Scene via bridge or Unused/).waitFor();
   });
   await scenario('battery-read-wake-phases-and-restart-recovery',async(p,s)=>{
     await battery(p,s);
@@ -888,6 +890,31 @@ function fixture() {
     assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await p.screenshot({path:path.join(evidence,'accessory-mobile.png'),fullPage:true});
   },true);
+  for (const mobile of [false,true]) await scenario('keypad-scene-via-bridge-' + (mobile?'mobile':'desktop'), async (p,s)=>{
+    s.features.scenes=true;
+    s.snapshot.scene_workflow={enabled:true,operations:[],scenes:[
+      {id:'movie',name:'Movie & Relax',status:'ready',activation_ready:true,unchecked:[]},
+      {id:'unfinished',name:'Incomplete',status:'ready',activation_ready:true,unchecked:[40002]},
+      {id:'stale',name:'Unavailable',status:'ready',activation_ready:false,unchecked:[]}]};
+    await keypad(p,s);
+    s.snapshot.status.mqtt_ready=false;
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByLabel('Button 1 control',{exact:true}).selectOption('scene');
+    const picker=p.getByLabel('Button 1 scene',{exact:true});
+    await picker.waitFor();
+    assert.equal(await picker.locator('option').count(),2);
+    assert(await p.getByRole('button',{name:'Save changes',exact:true}).isDisabled());
+    await picker.selectOption('movie');
+    assert(await p.getByText(/Scene via bridge requires the Pi/).isVisible());
+    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    s.handlers['/api/keypad/save']=({send})=>{acceptKeypad(s,[{slot:1,state:'writing'}]);return send({accepted:true,job_id:'save-one'},202);};
+    await p.getByRole('button',{name:'Save 1 change',exact:true}).click();
+    await p.waitForFunction(()=>keypadSaves.get(40003)?.job==='save-one');
+    assert.deepEqual(s.calls.filter(c=>c.path==='/api/keypad/save').map(c=>c.body),
+      [{target:40003,revision:'keypad-rev-1',changes:[{slot:1,mode:'scene',scene_id:'movie'}]}]);
+    assert(s.dialogs[0].includes('Scene via bridge · Movie & Relax'));
+    assert(s.dialogs[0].includes('replaces Home Assistant events'));
+  },mobile);
   await scenario('keypad-dropdown-survives-live-snapshots',async(p,s)=>{
     await keypad(p,s);
     await p.locator('#kpM1').focus();
@@ -2224,6 +2251,14 @@ function fixture() {
     assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert(!s.calls.some(c=>c.body));
     await p.screenshot({path:path.join(evidence,'timing-mobile.png'),fullPage:true});
+    trace.scene_id='absent';trace.source='keypad';trace.first_match_ms=194;trace.report_spread_ms=86;
+    s.snapshot.status.command_timings.group_comparisons=[{target:300,brightness:255,wall_ms:115,bridge_ms:132}];
+    await p.evaluate(snapshot=>applySnapshot(snapshot),clone(s.snapshot));
+    await p.getByText(/Keypad via bridge/).waitFor();
+    assert(await p.getByText('194 ms',{exact:true}).isVisible());
+    assert(await p.getByText('86 ms',{exact:true}).isVisible());
+    assert(await p.getByText(/Wall control 115 ms · Bridge 132 ms/).isVisible());
+    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   },true);
   await scenario('removal-publication-cleanup-visible-with-no-uncertain-write',async(p,s)=>{
     s.snapshot.status.pending_transactions=0;s.snapshot.status.publication_pending=1;

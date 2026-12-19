@@ -12,7 +12,12 @@ window.BridgeBackup = (() => {
   const message = text => { if (field('backupResult')) field('backupResult').textContent = text; };
   const clearArchiveInputs = () => { selectedPlainFile = null; inspectingFile = false; for (const id of ['backupPassword','backupPasswordConfirm','restorePassword','restoreFile']) if (field(id)) field(id).value = ''; };
   function clearOwner() { if (field('backupOwnerPassword')) field('backupOwnerPassword').value = ''; }
-  function clearSecrets() { clearArchiveInputs(); clearOwner(); }
+  function clearSchedulePassword() {
+    if (!field('schedulePassword')) return;
+    field('schedulePassword').value = field('scheduleConfirm').value = '';
+    field('scheduleConfirm').setCustomValidity('');
+  }
+  function clearSecrets() { clearArchiveInputs(); clearSchedulePassword(); clearOwner(); }
   function ownerReady() {
     return !status?.owner_password_required || field('backupOwnerPassword').reportValidity();
   }
@@ -63,6 +68,43 @@ window.BridgeBackup = (() => {
         <p class="hint" id="backupPasswordHint">Use at least 12 characters. The file includes credentials needed to control your lights.</p>
         <button class="btn primary" id="backupCreate" type="submit">Download backup</button>
       </fieldset></form>` : ''}
+      ${!options.setup ? `<form id="scheduleForm" autocomplete="off" hidden><fieldset id="scheduleFields" disabled>
+        <h4>Scheduled backups</h4>
+        <p id="scheduleSummary" class="hint"></p>
+        <p id="scheduleError" role="alert" hidden></p>
+        <details id="scheduleEditor"><summary>Edit schedule</summary>
+          <label class="backup-check"><input type="checkbox" id="scheduleEnabled"><span>Make automatic full backups</span></label>
+          <div id="scheduleOptions">
+            <div class="field"><label for="scheduleDay">Frequency</label>
+              <select id="scheduleDay" class="inp"><option value="-1">Every day</option>
+                ${['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((name, i) => `<option value="${i}">Every ${name}</option>`).join('')}</select></div>
+            <div class="field"><label for="scheduleTime">Backup time (UTC)</label><input type="time" id="scheduleTime" class="inp" required>
+              <p class="hint" id="scheduleLocalTime"></p></div>
+            <div class="field"><label for="scheduleKeep">Copies to keep on each destination (1–30)</label>
+              <input type="number" id="scheduleKeep" class="inp" min="1" max="30" step="1" inputmode="numeric" required></div>
+            <p class="hint">Older scheduled copies rotate after a successful save. Downloaded files stay untouched. Copies on this Pi alone cannot protect against a failed SD card.</p>
+            <label class="backup-check"><input type="checkbox" id="scheduleMirror"><span>Also save an encrypted copy to a mounted folder</span></label>
+            <p id="scheduleNetworkHelp" class="hint">Set up the share on your Pi first using the backup guide. The bridge needs HALO_BACKUP_MOUNT and a marked folder. A missing share leaves a local backup and a warning.</p>
+            <label class="backup-check" id="scheduleProtectChoice"><input type="checkbox" id="scheduleProtect"><span>Encrypt scheduled backups</span></label>
+            <p class="hint" id="schedulePlain">Anyone with this file can read your lighting and MQTT credentials.</p>
+            <div id="scheduleSecrets">
+              <p class="hint">Use 12–256 characters. This Pi stores the password privately to run unattended. Keep your own separate copy for recovery.</p>
+              <p class="hint" id="scheduleReuse">Leave both fields empty to keep the saved password. A change applies to future copies only.</p>
+              <div class="field"><label for="schedulePassword">Schedule password</label><input type="password" class="inp" id="schedulePassword" minlength="12" maxlength="256" autocomplete="new-password"></div>
+              <div class="field"><label for="scheduleConfirm">Confirm schedule password</label><input type="password" class="inp" id="scheduleConfirm" minlength="12" maxlength="256" autocomplete="new-password"></div>
+            </div>
+          </div>
+          <p id="scheduleStop" class="hint">Disabling the schedule removes its saved password and leaves existing files in place.</p>
+          <button type="submit" class="btn primary">Save schedule</button>
+        </details>
+        <button type="button" class="btn" id="scheduleRun">Back up now using saved schedule</button>
+        <div id="scheduleFiles" class="field">
+          <label for="scheduleFile">Copies on this Pi</label><select id="scheduleFile" class="inp"></select>
+          <button type="button" class="btn" id="scheduleDownload">Download selected copy</button>
+          <p class="hint">To restore, download a copy and choose it below.</p>
+        </div>
+        <p id="scheduleResult" role="status"></p>
+      </fieldset></form>` : ''}
       <form id="backupRestoreForm" autocomplete="off"><fieldset id="backupRestoreFields" disabled>
         ${!options.setup ? '<h4>Restore a backup</h4>' : ''}
         <p>Choose a full HALO Local backup to review before restoring. A device-list export is not a full backup.</p>
@@ -104,6 +146,8 @@ window.BridgeBackup = (() => {
     if (field('backupCreateFields')) field('backupCreateFields').disabled = blocked || status?.enabled === false || !status?.backup_supported;
     field('backupRestoreFields').disabled = blocked || status?.enabled === false || !status?.restore_supported || attempted;
     field('backupRefresh').disabled = busy || loading || finished;
+    if (field('scheduleFields')) field('scheduleFields').disabled =
+      blocked || !status?.schedule || status?.schedule?.unavailable || status?.schedule?.running || attempted;
     const apply = field('backupApply');
     if (apply) apply.disabled = blocked || attempted || !preview?.can_restore || Date.now() >= expires ||
       !field('backupConfirmReplace')?.checked || !field('backupConfirmHistory')?.checked ||
@@ -118,9 +162,9 @@ window.BridgeBackup = (() => {
       status = await request('/api/backup/status');
       field('backupAvailability').textContent = status.enabled === false ? status.reason || 'Full backup and restore is unavailable on this installation.' :
         options.setup ? 'Restore here to use your existing paired lights on this Pi.' :
-        status.last_backup?.created_at ? 'Last backup created: ' + new Date(status.last_backup.created_at).toLocaleString() + '. Keep a copy off this Pi.' : 'No backup has been created by this installation yet.';
+        status.last_backup?.created_at ? 'Last manual backup created ' + new Date(status.last_backup.created_at).toLocaleString() + '. Keep a copy off this Pi.' : 'No manual backup has been created yet.';
     } catch (error) { status = null; field('backupAvailability').textContent = failure(error,'Could not load backup support. Refresh backup status to try again.'); }
-    finally { loading = false; controls(); }
+    finally { loading = false; drawSchedule(); controls(); }
   }
   function dropPreview() {
     clearTimeout(expiryTimer); expiryTimer = null; preview = null; expires = 0;
@@ -155,6 +199,97 @@ window.BridgeBackup = (() => {
       reader.onload = () => resolve(String(reader.result).split(',')[1] || ''); reader.readAsDataURL(file);
     });
   }
+  function download(result) {
+    if (typeof result.archive !== 'string' || !result.archive || result.archive.length >= MAX_REQUEST_BYTES) throw new Error('Missing backup file');
+    const decoded = atob(result.archive), chunks = [];
+    for (let start=0;start<decoded.length;start+=65536) { const part=decoded.slice(start,start+65536), bytes=new Uint8Array(part.length);for(let i=0;i<part.length;i++)bytes[i]=part.charCodeAt(i);chunks.push(bytes); }
+    const url = URL.createObjectURL(new Blob(chunks,{type:'application/octet-stream'})), link = document.createElement('a');
+    const name = typeof result.filename === 'string' ? result.filename.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g,'').slice(0,128) : '';
+    link.href = url; link.download = name || 'halo-local-' + new Date().toISOString().slice(0,10) + '.halobackup'; document.body.append(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),60000);
+  }
+  function scheduleOptions() {
+    const schedule = status?.schedule;
+    if (!field('scheduleForm') || !schedule) return;
+    const enabled = field('scheduleEnabled').checked;
+    const mirror = field('scheduleMirror').checked;
+    const required = !status.trusted_lan_backups || mirror;
+    const encrypt = enabled && (required || field('scheduleProtect').checked);
+    field('scheduleOptions').hidden = !enabled;
+    field('scheduleStop').hidden = enabled || !schedule.enabled;
+    field('scheduleProtectChoice').hidden = required;
+    field('scheduleNetworkHelp').hidden = !mirror;
+    field('scheduleSecrets').hidden = !encrypt;
+    field('schedulePlain').hidden = encrypt;
+    field('scheduleReuse').hidden = !schedule.encrypted;
+    for (const id of ['scheduleTime','scheduleKeep']) field(id).disabled = !enabled;
+    if (!encrypt) clearSchedulePassword();
+    for (const id of ['schedulePassword','scheduleConfirm']) {
+      field(id).required = encrypt && !schedule.encrypted;
+      field(id).disabled = !encrypt;
+    }
+    const time = field('scheduleTime').value;
+    const local = new Date();
+    if (time) local.setUTCHours(...time.split(':').map(Number), 0, 0);
+    field('scheduleLocalTime').textContent = time ? 'Today that is ' + local.toLocaleTimeString([], {hour:'numeric',minute:'2-digit',timeZoneName:'short'}) + ' here. UTC stays fixed through daylight saving changes.' : '';
+  }
+  function drawSchedule() {
+    const form = field('scheduleForm');
+    if (!form) return;
+    const schedule = status?.schedule;
+    form.hidden = !schedule;
+    if (!schedule) return;
+    const latest = schedule.files[0];
+    field('scheduleSummary').textContent = [
+      schedule.running ? 'Backup in progress. Refresh backup status to check again.' :
+        schedule.enabled ? 'Next backup ' + new Date(schedule.next_run).toLocaleString() + '.' : 'Automatic backups are off.',
+      schedule.enabled ? (schedule.mirror ? 'Pi and mounted folder.' : 'On this Pi only.') : '',
+      latest ? 'Last saved ' + new Date(latest.created_at).toLocaleString() + '.' : ''
+    ].filter(Boolean).join(' ');
+    field('scheduleError').hidden = !schedule.error;
+    field('scheduleError').textContent = schedule.error || '';
+    field('scheduleEnabled').checked = schedule.enabled;
+    field('scheduleDay').value = String(schedule.day);
+    field('scheduleTime').value = schedule.time;
+    field('scheduleKeep').value = schedule.keep;
+    field('scheduleMirror').checked = schedule.mirror;
+    field('scheduleProtect').checked = schedule.encrypted;
+    field('scheduleRun').hidden = !schedule.enabled;
+    field('scheduleFile').replaceChildren(...schedule.files.map(row =>
+      new Option([new Date(row.created_at).toLocaleString(), row.encrypted ? 'Encrypted' : 'No password', row.copied ? 'Copied' : ''].filter(Boolean).join(' · '), row.id)));
+    field('scheduleFiles').hidden = !latest;
+    field('scheduleResult').textContent = '';
+    scheduleOptions();
+  }
+  async function scheduleAction(action) {
+    const schedule = status?.schedule;
+    if (!schedule || schedule.unavailable || busy || loading || finished || options.isBlocked?.() || !ownerReady()) return;
+    const message = text => field('scheduleResult').textContent = text;
+    let data = {revision:schedule.revision};
+    if (action === 'schedule') {
+      const password = field('schedulePassword'), confirm = field('scheduleConfirm');
+      confirm.setCustomValidity(confirm.value === password.value ? '' : 'The two passwords must match.');
+      if (!field('scheduleForm').reportValidity()) return;
+      const enabled = field('scheduleEnabled').checked;
+      Object.assign(data,{enabled, day:Number(field('scheduleDay').value), time:enabled ? field('scheduleTime').value : schedule.time,
+        keep:enabled ? field('scheduleKeep').valueAsNumber : schedule.keep, mirror:enabled && field('scheduleMirror').checked,
+        password:password.disabled ? null : password.value});
+    } else if (action === 'download') data = {id:field('scheduleFile').value};
+    clearSchedulePassword(); setBusy(true);
+    message(action === 'run' ? 'Creating and checking your backup…' : action === 'schedule' ? 'Saving schedule…' : 'Checking saved copy…');
+    try {
+      const result = await request('/api/backup/' + action, data);
+      if (action === 'download') {
+        download(result); message('Download started. Keep this file somewhere private.');
+      } else {
+        status.schedule = result;
+        drawSchedule();
+        field('scheduleEditor').open = false;
+        message(action === 'schedule' ? 'Schedule saved.' : result.error ? 'Check the warning above.' : 'Backup saved and verified.');
+      }
+    } catch (error) {
+      message(failure(error, 'Could not confirm the result. Refresh backup status before trying again.'));
+    } finally { data.password = ''; clearOwner(); setBusy(false); }
+  }
   async function create() {
     if (busy || loading || finished || status?.enabled === false || !status?.backup_supported || options.isBlocked?.()) return;
     const password = field('backupPassword'), confirm = field('backupPasswordConfirm');
@@ -164,12 +299,7 @@ window.BridgeBackup = (() => {
     let data = plain ? {unencrypted:true} : {password:password.value}; clearArchiveInputs(); setBusy(true); message('Creating and checking your backup…');
     try {
       const result = await request('/api/backup/create',data); data.password = '';
-      if (typeof result.archive !== 'string' || !result.archive || result.archive.length >= MAX_REQUEST_BYTES) throw new Error('Missing backup file');
-      const decoded = atob(result.archive), chunks = [];
-      for (let start=0;start<decoded.length;start+=65536) { const part=decoded.slice(start,start+65536), bytes=new Uint8Array(part.length);for(let i=0;i<part.length;i++)bytes[i]=part.charCodeAt(i);chunks.push(bytes); }
-      const url = URL.createObjectURL(new Blob(chunks,{type:'application/octet-stream'})), link = document.createElement('a');
-      const name = typeof result.filename === 'string' ? result.filename.split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g,'').slice(0,128) : '';
-      link.href = url; link.download = name || 'halo-local-' + new Date().toISOString().slice(0,10) + '.halobackup'; document.body.append(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),60000);
+      download(result);
       message(plain ? 'Backup downloaded without a password. Keep the file private.' : 'Encrypted backup created. Keep the downloaded file and its password safe.');
     } catch (error) { message(failure(error,'The backup download was not confirmed. Check your downloads before creating another backup. Nothing is retried automatically.')); }
     finally { data.password = ''; data = null; clearSecrets(); setBusy(false); }
@@ -221,6 +351,17 @@ window.BridgeBackup = (() => {
         field('backupPasswordConfirm').setCustomValidity('');
         controls();
       };
+      if (field('scheduleForm')) {
+        field('scheduleForm').onsubmit = event => { event.preventDefault(); scheduleAction('schedule'); };
+        field('scheduleRun').onclick = () => scheduleAction('run');
+        field('scheduleDownload').onclick = () => scheduleAction('download');
+        field('scheduleForm').oninput = () => {
+          field('scheduleConfirm').setCustomValidity('');
+          field('scheduleResult').textContent = '';
+          scheduleOptions();
+        };
+        field('scheduleEditor').ontoggle = () => { if (!field('scheduleEditor').open) clearSchedulePassword(); };
+      }
       field('restoreFile').onchange = async () => {
         const file = field('restoreFile').files?.[0];
         dropPreview();
@@ -252,6 +393,6 @@ window.BridgeBackup = (() => {
     if (!loadAttempted) { loadAttempted = true; load(); }
     controls();
   }
-  function discardDraft() { if (!busy) { clearSecrets(); dropPreview(); message(''); controls(); } }
+  function discardDraft() { if (!busy) { clearSecrets(); dropPreview(); drawSchedule(); message(''); controls(); } }
   return {activate,clearSecrets,discardDraft,controls,isBusy:()=>busy};
 })();

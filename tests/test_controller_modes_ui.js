@@ -143,7 +143,21 @@ function fixture(model=91, mode='ha') {
     assert(!g.html().includes('bridge’s record') && g.html().includes('Wake-Up'));
     g.elements['#dimmerControlMode'].value='native';g.elements['#dimmerControlGroup'].value='301';
     await g.run('previewDimmerControl()');
-    assert.equal(g.run('dimmerControlReviewValid(dimmerControlReview)'),false,'Anyplace reviews still need an observed tap');
+    assert.equal(g.run('dimmerControlReviewValid(dimmerControlReview)'),false,'Anyplace reviews need exact evidence');
+    g.view.control_configuration.review_from_record=true;
+    assert(g.run('dimmerControlReviewValid(dimmerControlReview)'));
+    g.view.observed_target={target:302};assert(!g.run('dimmerControlReviewValid(dimmerControlReview)'));
+    g.view.observed_target=null;
+    const progress={target:40001,job_id:'job-x',instance:'one',operation:'anyplace_control',product_id:81,phase:'waiting_for_wake'};
+    g.S.status.jobs[40001]={id:'job-x',state:'running',progress};
+    assert(g.run('anyplacePhaseText(40001)').includes('Wake-Up'));
+    progress.operation='anyplace_recovery';progress.phase='observing';
+    assert(g.run('anyplacePhaseText(40001)').includes('Wake received'));
+    for(const field of ['job_id','instance','target','product_id','operation','phase']){
+      const old=progress[field];progress[field]='wrong';
+      assert.equal(g.run('anyplacePhaseText(40001)'),'');progress[field]=old;
+    }
+    g.S.status.jobs[40001].progress=null;assert.equal(g.run('anyplacePhaseText(40001)'),'');
     g.S.status.jobs[40001]={id:'job-x',state:'completed',result:{transaction:'t',mode:'native',group:301,
       acknowledged:false,acceptance_required:false,accepted_observed_behavior:false,assignment_read_back:false}};
     assert.equal(g.calls.length,1);

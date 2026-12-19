@@ -26,6 +26,9 @@ services:
       HALO_ADAPTER: ${HALO_ADAPTER:-hci0}
     volumes:
       - halo-data:/data
+      # Optional host-mounted share. An empty volume cannot receive copies
+      # without the explicit marker documented in the backup guide.
+      - "${HALO_BACKUP_MOUNT:-halo-backup-target}:/halo-backups"
       - /run/halo-local-update:/run/halo-local-update:ro
       - type: bind
         source: /run/dbus/system_bus_socket
@@ -40,6 +43,7 @@ services:
       start_period: 30s
       retries: 3
 volumes:
+  halo-backup-target:
   halo-data:
     # Stable across checkout/folder names. Never delete this to fix startup.
     name: halo-local-data

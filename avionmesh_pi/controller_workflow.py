@@ -4,6 +4,7 @@ Consumes current-session bindings only. Endpoint/service admission remains autho
 No transport, storage writes, recovery dispatch, or automatic write retries occur here.
 """
 from .keypad import snapshot
+from .keypad_scenes import routes
 from .keypad_ownership import owned_assignments, owned_targets, stored_tables
 from .dimmer_control import (dimmer_control_status, dimmer_identity, imported_dimmer_source, is_light_destination,
                              confirmed_dimmer_assignment)
@@ -169,7 +170,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                         mqtt_enabled=False, mqtt_ready=False, retired_claims=(), retired_addresses=(),
                         groups=(), last_event=None, owned_ha=None, target_sources=None, known_targets=(),
                         dimmer_token=0, bindings=None, cached_mapping=None, cloud_source=None,
-                        lights=None):
+                        lights=None, scene_routes=None, scene_results=None):
     """Return safe UI data for one inventory device, or None for a non-controller.
 
     ``table`` must come from the live router, not persisted bindings. Native observation
@@ -290,7 +291,9 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
         status = 'unused' if unused else 'verified_mapping' if known and unique else 'ambiguous_target' if known else 'unsupported_assignment'
         owned = (owned_ha.get(row['target'], {}).get('slot') == row['slot']
                  and known and unique and row['level'] == 255)
-        mode = ('unassigned' if unused else 'ha' if owned else
+        route = (scene_routes or {}).get(str(row['slot']))
+        linked = owned and route and route['target'] == row['target']
+        mode = ('unassigned' if unused else 'scene' if linked else 'ha' if owned else
                 'native' if known and row['target'] not in protected_targets else 'unknown')
         slot_editable = ((unused or known)
                          and (row['target'] not in protected_targets or owned and model in (126, 127)
@@ -303,8 +306,10 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                       'status': status, 'editable': bool(editable), 'draft_editable': bool(draft_editable),
                       'ha_draft_available': bool(draft_editable and caps.get('inventory_complete') is True),
                       'assignment_mode': mode,
+                      **({'scene_id': route['scene_id'],
+                          'scene_result': (scene_results or {}).get((target, row['slot']))} if linked else {}),
                       'ha_owned': bool(owned), 'ha_available': ha_reason is None,
-                      'ha_reason': ha_reason, 'ha_ready': bool(owned and mqtt_enabled and mqtt_ready
+                      'ha_reason': ha_reason, 'ha_ready': bool(owned and not linked and mqtt_enabled and mqtt_ready
                           and device.get('exposed', False) and mesh_ready and not pending),
                       'preserved_by_setup': not unused})
 
@@ -322,7 +327,7 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                     or any(type(slot) is not int or not 1 <= slot <= 4 for slot in planned)
                     or len(set(planned)) != len(planned) or _table(detail.get('desired')) != current):
                 continue
-            if all(slots[slot - 1]['ha_owned'] for slot in planned):
+            if all(slots[slot - 1]['assignment_mode'] == 'ha' for slot in planned):
                 keypad_ha_setup = {'transaction': journal['id'], 'slots': list(planned),
                                    'revision': current['revision']}
                 break
@@ -380,6 +385,11 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                          if kind == 'keypad_setup' else 'Do not resend an uncertain write.'})
     native_receipts = [j for j in journals if j['target'] == target and j['kind'] == 'dimmer_edit']
     accepted_native = native_receipts[-1]['id'] if native_receipts and native_receipts[-1]['status'] == 'verified' else None
+    if cached_mapping and scene_routes:
+        cached_mapping = dict(cached_mapping, slots=[
+            dict(row, scene_id=scene_routes[str(row['slot'])]['scene_id'])
+            if scene_routes.get(str(row['slot']), {}).get('target') == row['target'] else row
+            for row in cached_mapping['slots']])
     return {'device_id': target, 'product_id': model, 'model': MODELS[model],
             'keypad_ha_setup': keypad_ha_setup, 'control_configuration': control_configuration,
             'imported_ha_control': cloud_source is not None,
@@ -428,6 +438,8 @@ def controller_workflows(runtime, *, read_only=False):
             known_targets=runtime.store.get('known_targets', []),
             dimmer_token=runtime.store.get('dimmer_token', 0), bindings=stored_tables(runtime.store) if device['product_id'] in (81, 91) else None,
             owned_ha=owned_targets(runtime.store, device['device_id']),
+            scene_routes=routes(runtime.store, device['device_id']) if device['product_id'] in (126, 127) else None,
+            scene_results=getattr(getattr(runtime, 'keypad_scenes', None), 'last', None),
             last_event=getattr(runtime, 'controller_events', {}).get(device['device_id']),
             cached_mapping=router.battery_cache.status(device['device_id'])
                 if not read_only and not getattr(runtime, 'preview_only', False)

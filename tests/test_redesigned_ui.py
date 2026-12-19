@@ -98,7 +98,7 @@ class RedesignedHttpTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get('/api/capabilities', headers=self.headers)
         data = await response.json()
         self.assertEqual(data['bridge'], 'pi-avionmesh')
-        self.assertEqual(data['features']['pairable_types'], [93, 134, 127, 126, 91, 81])
+        self.assertEqual(data['features']['pairable_types'], [93, 134, 127, 126, 91, 81, 90, 94, 97, 167])
         for off in ('group_edit', 'keypad_edit', 'remove', 'backup', 'all_lights'):
             self.assertIs(data['features'][off], False)
         self.assertIn('93', data['types']['lights'])

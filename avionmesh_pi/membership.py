@@ -8,7 +8,6 @@ import copy
 import json
 from contextlib import asynccontextmanager
 from .protocol import integer, model_command
-from .bridge import LIGHTS
 from .errors import OperationNotStarted
 from .runtime import _ReplyTimeout
 
@@ -48,8 +47,8 @@ class Membership:
             raise ValueError('Membership programming disabled or invalid request')
         destination = next((g for g in r.store.inventory()['groups'] if g['group_id']==group),None)
         device = r.core.devices.get(target)
-        if not destination or destination['protected'] or not device or device.product_id not in LIGHTS:
-            raise ValueError('Expected known load and ordinary group')
+        if not destination or destination['protected'] or not device or device.product_id not in MEMBERSHIP_SCHEMAS:
+            raise ValueError('Expected a qualified load and ordinary group')
         self._available()
         async with r.operation:
             identifier = r.store.begin('group_membership',target,{'group':group,'desired_member':member,

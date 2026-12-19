@@ -16,6 +16,16 @@ function fixture(replies=[{devices:[one]},{devices:[]},{devices:[]}]){
  return {S,calls,messages,run,setNow:n=>now=n,advance:ms=>now+=ms,replies};
 }
 (async()=>{
+ for(const model of [90,94,97,167]){
+  const enabled=fixture([{devices:[{...one,identity:{candidate_model:model}}]},{devices:[]},{devices:[]}]);
+  enabled.S.caps.features.pairable_types.push(model);
+  await enabled.run('startSearch()');
+  assert(enabled.run('rowReady(wizRows()[0])'));assert(!enabled.run('wizRows()[0].sel'));
+  assert(enabled.run('foundRow(wizRows()[0])').includes('Experimental'));
+  assert(!enabled.run('foundRow({...wizRows()[0],detected_product_type:null})').includes('value="'+model+'"'));
+  assert(!enabled.run('rowReady({...wizRows()[0],detected_product_type:null,manual:'+model+'})'));
+ }
+ console.log('PASS additional HALO loads require catalog detection and explicit selection');
  let f=fixture();await f.run('startSearch()');
  assert.equal(f.run('wizRows().length'),1);assert.equal(f.run('rowReady(wizRows()[0])'),true);
  assert.equal(f.run('wizRows()[0].lastRound'),1);assert.equal(f.S.wiz.lastRound,3);

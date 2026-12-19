@@ -103,6 +103,40 @@ class BatteryManagedEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(24574, owned_targets(self.store, 40001))
         self.assertTrue({24574, 24575}.issubset(self.store.get('known_targets')))
 
+    async def test_scene_uses_proven_private_target_and_fresh_matching_press_after_reconnect(self):
+        from avionmesh_pi.controller_workflow import controller_workflows
+        from avionmesh_pi.protocol import plan_light_command
+        from avionmesh_pi.scene_protocol import candidate_recall
+        from test_keypad_scene_routes import SCENE, install_scene
+
+        install_scene(self.runtime)
+        await self.save([SCENE])
+        self.assertEqual(self.verbs(), [5, 2, 2])
+        self.assertTrue(all(0 <= sent - wake < 1501 for sent, wake in self.writes_at))
+        wakes = len(self.wakes)
+        await self.save([{'slot': 1, 'mode': 'ha', 'previous_scene': 'cozy'}])
+        await self.save([SCENE])
+        self.assertEqual(len(self.wakes), wakes)
+        self.assertEqual(self.verbs(), [5, 2, 2])
+        self.reconnect()
+        view = controller_workflows(self.runtime)[0]
+        self.assertFalse(view['assignment_read_back'])
+        self.assertEqual(view['cached_mapping']['slots'][0]['scene_id'], 'cozy')
+        recalls = []
+        async def record(frame):
+            recalls.append(decrypt_mcp(frame, KEY).payload)
+        self.transport.send = record
+        frame = encrypt_mcp(plan_light_command(24575, brightness=255), KEY, 2000, 40001)
+        self.runtime.observe(frame, self.now)
+        await asyncio.gather(*self.runtime.keypad_scenes.tasks)
+        self.assertEqual(recalls, [candidate_recall(1)[3:]])
+        self.store.observe_target(24575, 40005)
+        self.reconnect()
+        frame = encrypt_mcp(plan_light_command(24575, brightness=255), KEY, 2001, 40001)
+        self.runtime.observe(frame, self.now)
+        await asyncio.gather(*self.runtime.keypad_scenes.tasks)
+        self.assertEqual(len(recalls), 1)
+
     async def test_wired_flag_does_not_enable_battery_ha_editing(self):
         self.runtime.capabilities = {'wired_editor': True, 'inventory_complete': True}
         wakes = len(self.wakes)

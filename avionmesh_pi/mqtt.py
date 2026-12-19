@@ -354,7 +354,8 @@ class MqttService:
                     # Keep this intent coalescible until the final pre-setter hook;
                     # after that removal it is never requeued after uncertainty.
                     if isinstance(target, tuple):
-                        await self.runtime.scene_engine.activate(target[1], admission=admit_first_setter)
+                        await self.runtime.scene_engine.activate(target[1], admission=admit_first_setter,
+                                                                 source='mqtt', received_ms=intent[0])
                     else:
                         await self.runtime.control(target, intent[3], confirm=False, generation=intent[1],
                             admission=admit_first_setter, admission_timeout=remaining, received_ms=intent[0])

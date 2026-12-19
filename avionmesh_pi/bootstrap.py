@@ -5,6 +5,7 @@ import time
 from .bluez import BlueZTransport, SERVICE
 from .bridge import CONTROLLERS, LIGHTS
 from .relay_identity import OBSERVED_RELAYS
+from .identity import CATALOG_LOADS, completed_catalog_claim
 
 
 def address_text(value):
@@ -39,6 +40,7 @@ def relay_devices(store):
         if (journal.get('kind') != 'claim' or journal.get('status') != 'verified'
                 or journal.get('id') in retired or journal.get('target') not in owned
                 or detail.get('product_id') != owned[journal['target']]['product_id']
+                or (detail.get('product_id') in CATALOG_LOADS and not completed_catalog_claim(detail))
                 or not isinstance(identity, str) or len(identity) != 32):
             continue
         try:

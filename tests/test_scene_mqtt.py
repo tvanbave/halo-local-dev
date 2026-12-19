@@ -21,7 +21,7 @@ class Engine:
         self.before = None
     def status(self):
         return deepcopy({'scenes': self.scenes, 'operations': self.operations})
-    async def activate(self, identifier, *, admission=None):
+    async def activate(self, identifier, *, admission=None, source=None, received_ms=None):
         if self.before:
             self.before()
         if admission:

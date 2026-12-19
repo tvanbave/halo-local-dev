@@ -13,6 +13,7 @@ class CommandTimings:
         self.capacity, self.lifetime_ms = capacity, lifetime_ms
         self.records = OrderedDict()
         self.serial, self.overwritten = 0, 0
+        self.session_start = 0
 
     def _expire(self):
         now = self.clock()
@@ -30,12 +31,22 @@ class CommandTimings:
             self.overwritten += 1
         self.records[self.serial] = {'id': self.serial, 'target': target,
             'members': frozenset(members), 'expected': dict(expected), 'reports': {},
-            'source': source if source in ('ui', 'mqtt', 'native', 'bridge') else 'bridge',
+            'source': source if source in ('ui', 'mqtt', 'native', 'bridge', 'keypad') else 'bridge',
             'received': received, 'dispatch': None, 'sent': None, 'first_report': None,
             'all_reports': None, 'first_published': None, 'all_published': None,
             'publish_queue_ms': None, 'publish_call_ms': None,
-            'shared': bool(shared), 'closed': None}
+            'shared': bool(shared), 'closed': None, 'first_match': None, 'per_member': None}
         return self.serial
+
+    def start_scene(self, scene, *, source, received_ms):
+        # A recall has no group state topic. Its individual settings are for
+        # correlation only, never an optimistic light value or delivery proof.
+        expected = {m['target']: {'brightness': m['brightness'], 'color_temp': m['kelvin']}
+                    for m in scene['members']}
+        ident = self.start(scene['reference'], expected, {'brightness': None, 'color_temp': None},
+                           source=source, received_ms=received_ms, shared=scene['exposed'])
+        self.records[ident].update(scene_id=scene['id'], per_member=expected)
+        return ident
 
     def dispatch(self, identifier):
         self._expire()
@@ -61,14 +72,20 @@ class CommandTimings:
             r['closed'] = 'dispatch_uncertain' if r['dispatch'] is not None else 'not_dispatched'
 
     def boundary(self):
+        self.session_start = self.serial
         for r in self.records.values():
             if r['closed'] is None:
                 r['closed'] = 'session_changed'
 
     @staticmethod
+    def _matches(r, member):
+        expected = r['per_member'][member] if r['per_member'] is not None else r['expected']
+        report = r['reports'].get(member, {})
+        return all(k in report and (v is None or report[k] == v) for k, v in expected.items())
+
+    @staticmethod
     def _matched(r):
-        return sum(all(field in r['reports'].get(member, {}) and (value is None or r['reports'][member][field] == value)
-                       for field, value in r['expected'].items()) for member in r['members'])
+        return sum(CommandTimings._matches(r, m) for m in r['members'])
 
     def observe(self, target, update, received_ms):
         self._expire()
@@ -82,8 +99,12 @@ class CommandTimings:
             r['reports'].setdefault(target, {}).update(fields)
             if r['first_report'] is None:
                 r['first_report'] = received_ms
-            if r['all_reports'] is None and self._matched(r) == len(r['members']):
-                r['all_reports'] = received_ms
+            if self._matches(r, target):
+                if r['first_match'] is None:
+                    r['first_match'] = received_ms
+                if (r['all_reports'] is None and len(r['reports']) == len(r['members'])
+                        and self._matched(r) == len(r['members'])):
+                    r['all_reports'] = received_ms
 
     def publication_tokens(self, message):
         """Freeze correlation when a state is queued, before it can be replaced."""
@@ -93,7 +114,7 @@ class CommandTimings:
             return ()
         tokens = []
         for r in self.records.values():
-            if (r['closed'] is not None or r['first_report'] is None
+            if (r['closed'] is not None or r['first_report'] is None or r['per_member'] is not None
                     or topic != f"{self.prefix}/light/{r['target']}/state"):
                 continue
             matches = all((('brightness' in payload or payload.get('state') in ('ON', 'OFF')) if value is None
@@ -142,6 +163,23 @@ class CommandTimings:
                                        'source': r['source'], 'members': sorted(r['members'])}
         return {str(target): value for target, value in latest.items()}
 
+    def _group_comparisons(self):
+        """Compare equivalent complete brightness observations within this session."""
+        pairs = {}
+        for r in reversed(self.records.values()):
+            if r['id'] <= self.session_start:
+                break
+            if (r['all_reports'] is None or r['closed'] in ('session_changed','dispatch_uncertain')
+                    or r['per_member'] is not None or len(r['members']) < 2
+                    or set(r['expected']) != {'brightness'} or type(r['expected']['brightness']) is not int):
+                continue
+            key = r['target'], r['members'], r['expected']['brightness']
+            side = 'wall' if r['source'] == 'native' else 'bridge'
+            pairs.setdefault(key, {}).setdefault(side, max(0, r['all_reports'] - r['first_match']))
+        return [dict(target=target, members=len(members), brightness=level,
+                     wall_ms=p['wall'], bridge_ms=p['bridge'])
+                for (target, members, level), p in pairs.items() if len(p) == 2][:4]
+
     def summary(self):
         self._expire()
         recent = []
@@ -157,9 +195,14 @@ class CommandTimings:
                 'queue_ms': elapsed('dispatch') if r['source'] != 'native' else None,
                 'dispatch_ms': None if r['source'] == 'native' or r['sent'] is None or r['dispatch'] is None else max(0, r['sent'] - r['dispatch']),
                 'first_report_ms': elapsed('first_report'), 'all_reports_ms': elapsed('all_reports'),
+                'first_match_ms': elapsed('first_match'),
+                'report_spread_ms': (max(0, r['all_reports'] - r['first_match'])
+                                     if r['all_reports'] is not None else None),
+                **({'scene_id': r['scene_id']} if r['per_member'] is not None else {}),
                 'mqtt_sent_ms': elapsed('first_published'), 'mqtt_all_reports_sent_ms': elapsed('all_published'),
                 'mqtt_queue_ms': r['publish_queue_ms'], 'mqtt_publish_call_ms': r['publish_call_ms']})
         return deepcopy({'capacity': self.capacity, 'overwritten': self.overwritten,
             'correlation': 'temporal_only_no_wire_command_identifier',
             'physical_delivery_proven': False, 'ha_receipt_measured': False,
-            'mqtt_completion': 'client_publish_returned', 'recent': recent})
+            'mqtt_completion': 'client_publish_returned', 'recent': recent,
+            'group_comparisons': self._group_comparisons()})

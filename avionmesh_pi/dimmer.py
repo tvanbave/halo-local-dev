@@ -50,7 +50,7 @@ class DimmerEditor(AccessoryOnboarding):
         r.packet_observers.append(observe)
         r.waiters.append(waiter)
         try:
-            packet = await asyncio.wait_for(future, min(timeout,15))
+            packet = await asyncio.wait_for(future, timeout)
             return received[id(packet)]
         finally:
             r.waiters.remove(waiter)
@@ -98,7 +98,8 @@ class DimmerEditor(AccessoryOnboarding):
             try:
                 wake_at = None
                 if device.product_id==81:
-                    wake_at = await self.wait_wake(target, baseline, generation, timeout)
+                    self.configuration.progress[target] = 'waiting_for_wake'
+                    wake_at = await self.wait_wake(target, baseline, generation, min(timeout, 15))
 
                 def admit():
                     if generation != r.generation or not r.mesh_ready or not r.transport.ready:
@@ -122,7 +123,11 @@ class DimmerEditor(AccessoryOnboarding):
                 attempted = True
                 admit()
                 command = target.to_bytes(2,'little')+b'\x73\0\x1b\0\0'+bytes([token])+group.to_bytes(2,'big')+b'\x01\0\0'
-                evidence = await self.observe_native(identifier,dispatch=command,timeout=timeout,admission=admit)
+                def admitted():
+                    admit()
+                    if device.product_id == 81:
+                        self.configuration.progress[target] = 'observing'
+                evidence = await self.observe_native(identifier,dispatch=command,timeout=timeout,admission=admitted)
                 detail['observed'] = evidence
                 self.save(identifier,detail,'uncertain')
                 self.observed[identifier] = r.clock()
@@ -150,6 +155,8 @@ class DimmerEditor(AccessoryOnboarding):
             raise RuntimeError('Mesh busy or offline')
         async with r.operation:
             detail = journal['detail']
+            if detail.get('product_id') == 81:
+                self.configuration.progress[journal['target']] = 'checking_target'
             detail['observed'] = await self.observe_native(identifier,timeout=timeout)
             self.save(identifier,detail,'uncertain')
             self.observed[identifier] = r.clock()

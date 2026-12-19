@@ -46,6 +46,34 @@ automatically.
 Set `"native_scenes": false` under `capabilities` in the configuration to switch
 scene features off.
 
+## Scene via bridge on a keypad
+
+On a wired or battery scene keypad, open **Controllers**, select the keypad and
+choose **Read button assignments**. Follow any wake prompts. For an editable
+numbered button, choose **Scene via bridge**, select a verified scene and save.
+Scenes with unchecked lights need **Verify saved settings** first.
+
+The Pi must be running and connected to the mesh. The button sends a command
+to a private, empty target. The Pi recognizes the press and sends one scene
+recall. Home Assistant and MQTT can be offline. Switching an existing verified
+Home Assistant button to a scene can reuse that target without another keypad
+write.
+
+- **This replaces Home Assistant events for the selected button.** The bridge
+  also ignores Off and dimming commands addressed to that button’s target.
+  Other buttons keep their own assignments. Choose **Home Assistant** again
+  to use the button for automations.
+- After reconnecting, wired keypads need a fresh table read. Battery keypads
+  can use a previously verified mapping only while the bridge still recognizes
+  the controller and its private target. A matching button command is required.
+  If another app changed the keypad, read its assignments again.
+- A busy or disconnected bridge can miss a press. The bridge never retries
+  an uncertain recall. If a save stops, review **Operations** before another
+  change. Removing a scene leaves its button inactive until you reassign it.
+  Reusing a scene number cannot redirect the button to a new scene.
+
+This option has offline test coverage. Physical keypad tests are still needed.
+
 ## Native behavior and qualification
 
 Verified activation sends one native scene broadcast, regardless of member count.
@@ -67,7 +95,23 @@ RL4 single-light recovery, two-light creation/editing and removal/isolation have
 Each complete preset and each removal checks both stored brightness and colour properties. Empty reads after a colour-only attempt do not rule out internal staging; that reference stays reserved for recovery.
 
 The supported reference range is 1–20, an implementation limit rather than measured
-hardware capacity. Scene assignment to keypad buttons is a separate future feature.
-Captured status values remain raw; acknowledgements alone never complete a save.
+hardware capacity. Captured status values remain raw. Acknowledgements alone
+never complete a save.
+
+### Investigating keypad control without a bridge
+
+Wired keypad table reads contain possible scene records with flag `0x20`.
+Their values match observed recalls. The exact programming steps remain
+unverified, so these rows stay read-only and their potential scene numbers
+stay reserved.
+
+For a future capture, use a spare keypad on an isolated test mesh. Record a
+baseline table, assign one scene to an unused button in HALO Home, then read
+the table twice and press that button. Repeat with a different scene on the
+same button, then clear it and confirm the original table. Keep the raw
+capture to compare primary and secondary writes, replies and physical
+results. Check each keypad model separately. To inspect a saved ESP capture
+offline, run `python -m avionmesh_pi scene-inspect --input-format esp-jsonl capture.jsonl`.
+Candidate rows are evidence for comparison only.
 
 Home Assistant uses its [MQTT scene integration](https://www.home-assistant.io/integrations/scene.mqtt/).

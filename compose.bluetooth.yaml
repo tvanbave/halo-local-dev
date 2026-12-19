@@ -69,6 +69,9 @@ services:
       HALO_ADAPTER: ${HALO_ADAPTER:-hci0}
     volumes:
       - halo-data:/data
+      # Optional host-mounted share. An empty volume cannot receive copies
+      # without the explicit marker documented in the backup guide.
+      - "${HALO_BACKUP_MOUNT:-halo-backup-target}:/halo-backups"
       - /run/halo-local-update:/run/halo-local-update:ro
       - halo-bluetooth-bus:/run/halo-bluetooth:ro
     healthcheck:
@@ -78,6 +81,7 @@ services:
       start_period: 30s
       retries: 3
 volumes:
+  halo-backup-target:
   halo-data:
     name: halo-local-data
   halo-bluetooth-bus:

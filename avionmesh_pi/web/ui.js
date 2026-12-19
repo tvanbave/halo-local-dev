@@ -687,6 +687,7 @@ function attentionItems() {
   const items = [], ls = lights();
   if (!S.synced) return items;
   const st = S.status || {};
+  if (st.backup_schedule_problem) items.push({t:'Check scheduled backups', s:'Open Backup and restore in Settings to see which copies were saved.', a:'Settings', f:"go('settings')"});
   if (st.pending_transactions) items.push({t:`${st.pending_transactions} unfinished operation${st.pending_transactions === 1 ? ' needs' : 's need'} review`, s:'Review them in Operations. Nothing is retried automatically.', a:'Review operations', f:"go('operations')"});
   if (st.publication_pending) items.push({t:`${st.publication_pending} removed device${st.publication_pending === 1 ? ' is' : 's are'} still being cleaned up in Home Assistant`, s:'Removal is confirmed. The bridge finishes the cleanup on its own; Operations can also retry it now.', a:'Open Operations', f:"go('operations')"});
   if (st.last_error && st.last_error !== 'bluetooth_connection_failed') items.push({t:'The bridge reported a problem', s:String(st.last_error), a:'Settings', f:"go('settings')"});
@@ -885,19 +886,29 @@ function keypadEditorNotice(id) {
 }
 function keypadDraft(id) {
   const v = keypadView(id); let draft = keypadDrafts.get(id);
-  // A draft belongs to one verified table. A new table revision discards it.
-  if (!draft || draft.revision !== v.revision) { draft = {revision:v.revision, slots:{}}; keypadDrafts.set(id, draft); }
+  // A local scene switch can leave the physical table revision unchanged.
+  const scenes = JSON.stringify((v.slots || []).map(r => r.scene_id));
+  if (!draft || draft.revision !== v.revision || draft.scenes !== scenes) { draft = {revision:v.revision, scenes, slots:{}}; keypadDrafts.set(id, draft); }
   return draft;
 }
 function keypadMode(row) {
   // Only the bridge can prove that a protected target belongs to this button.
-  if (row.assignment_mode) return row.assignment_mode === 'ha' && row.ha_owned !== true ? 'unknown' : row.assignment_mode;
+  if (row.assignment_mode) return ['ha','scene'].includes(row.assignment_mode) && row.ha_owned !== true ? 'unknown' : row.assignment_mode;
   return row.status === 'unused' ? 'unassigned' : (row.draft_editable ?? row.editable) === true ? 'native' : 'unknown';
 }
 function keypadMqttReady() { return S.status.mqtt_enabled === true && S.status.mqtt_ready === true; }
-function keypadRowEditable(row) { return (row.draft_editable ?? row.editable) === true && ['native','ha','unassigned'].includes(keypadMode(row)); }
+function keypadScenes() {
+  if (!feat('scenes') || !S.sceneWorkflow?.enabled) return [];
+  return (S.sceneWorkflow.scenes || []).filter(s => ['verified','ready'].includes(s.status) && s.activation_ready === true && !s.unchecked?.length);
+}
+function keypadSceneText(id) {
+  const scene = S.sceneWorkflow?.scenes?.find(s => s.id === id);
+  return scene ? scene.name : 'Unavailable scene';
+}
+const KEYPAD_SCENE_NOTE = 'Scene via bridge requires the Pi to be running. It replaces Home Assistant events for the selected button. Off and dimming for that target are ignored. Other buttons keep their assignments.';
+function keypadRowEditable(row) { return (row.draft_editable ?? row.editable) === true && ['native','ha','unassigned','scene'].includes(keypadMode(row)); }
 function keypadChoice(id, row) {
-  return keypadDraft(id).slots[row.slot] || {mode:keypadMode(row),
+  return keypadDraft(id).slots[row.slot] || {mode:keypadMode(row), scene_id:row.scene_id || '',
     group:keypadMode(row) === 'native' ? row.target : 0,
     preset:keypadMode(row) === 'native' ? row.preset : 255};
 }
@@ -905,10 +916,13 @@ function keypadChanges(id) {
   const v = keypadView(id); if (!v) return [];
   return (v.slots || []).filter(keypadRowEditable).map(row => {
     const c = keypadChoice(id, row), mode = keypadMode(row);
-    if (c.mode === 'unassigned' || c.mode === 'ha') return c.mode === mode ? null : {slot:row.slot, mode:c.mode};
+    const next = {slot:row.slot, mode:c.mode};
+    if (mode === 'scene') next.previous_scene = row.scene_id;
+    if (c.mode === 'scene') return !c.scene_id || c.scene_id === row.scene_id ? null : {...next,scene_id:c.scene_id};
+    if (c.mode === 'unassigned' || c.mode === 'ha') return c.mode === mode ? null : next;
     if (c.mode !== 'native' || !c.group) return null;
     if (mode === 'native' && c.group === row.target && c.preset === row.preset) return null;
-    const change = {slot:row.slot, mode:'native', group:c.group};
+    const change = {...next, group:c.group};
     // Send a level only when it is a deliberate choice, so a saved raw level is never rounded.
     if (mode !== 'native' || c.group !== row.target ? c.preset !== 255 : c.preset !== row.preset) change.brightness = c.preset;
     return change;
@@ -929,8 +943,13 @@ function setKeypadChoice(id, slot, key, value) {
   if (!row || !keypadRowEditable(row) || keypadSaves.get(id)?.busy || keypadSaves.get(id)?.review) return;
   const c = {...keypadChoice(id, row)};
   if (key === 'mode') {
-    if (!['native','ha','unassigned'].includes(value) || value === 'ha' && (!keypadHaAvailable(row) || !keypadMqttReady())) return;
+    if (!['native','ha','unassigned','scene'].includes(value) ||
+        value === 'scene' && (!keypadHaAvailable(row) || !keypadScenes().length) ||
+        value === 'ha' && (!keypadHaAvailable(row) || !keypadMqttReady())) return;
     c.mode = value;
+  } else if (key === 'scene_id') {
+    if (c.mode !== 'scene' || !keypadScenes().some(s => s.id === value)) return;
+    c.scene_id = value;
   } else if (key === 'group') {
     c.group = Number(value); c.mode = c.group ? 'native' : 'unassigned';
   } else if (key === 'preset') c.preset = Number(value);
@@ -943,27 +962,35 @@ function keypadSaveAllowed(id) {
     !keypadSaves.get(id)?.busy && !keypadSaves.get(id)?.review && keypadChanges(id).length > 0 && !keypadDuplicate(id) &&
     !(keypadView(id)?.slots || []).some(row => keypadRowEditable(row) &&
       (keypadChoice(id,row).mode === 'native' && !keypadChoice(id,row).group ||
+       keypadChoice(id,row).mode === 'scene' && keypadChoice(id,row).scene_id !== row.scene_id &&
+         (!keypadHaAvailable(row) || !keypadScenes().some(s => s.id === keypadChoice(id,row).scene_id)) ||
        keypadChoice(id,row).mode === 'ha' && keypadMode(row) !== 'ha' && (!keypadHaAvailable(row) || !keypadMqttReady())));
 }
 function keypadAssignmentText(row) {
   const mode = keypadMode(row);
+  if (mode === 'scene') return 'Scene via bridge · ' + keypadSceneText(row.scene_id);
   return mode === 'unassigned' ? 'Unused' : mode === 'ha' && row.ha_owned === true ? 'Home Assistant' :
     mode === 'native' ? `${gName(row.target)} at ${pct(row.preset)}%` : `Protected or unknown assignment · ${gName(row.target)}`;
 }
 function keypadChangeText(id, change) {
   const row = keypadView(id).slots.find(r => r.slot === change.slot);
   const from = keypadAssignmentText(row);
+  if (change.mode === 'scene') return `Button ${change.slot}: ${from} → Scene via bridge · ${keypadSceneText(change.scene_id)}`;
   const level = change.brightness ?? (change.group === row.target ? row.preset : 255);
   return `Button ${change.slot}: ${from} → ${change.mode === 'unassigned' ? 'Unused' : change.mode === 'ha' ? 'Home Assistant (automation required)' : `${gName(change.group)} at ${pct(level)}%`}`;
 }
 async function saveKeypad(id) {
   if (!keypadSaveAllowed(id)) return;
   const v = keypadView(id), changes = keypadChanges(id);
-  if (!confirm(`Save these button changes to ${dev(id)?.name || 'the keypad'}?\n\n${changes.map(c => keypadChangeText(id, c)).join('\n')}\n\nEach button is written once and then read back. Nothing is retried automatically.`)) return;
+  const sceneSwitch = changes.some(c => c.mode === 'scene' || c.previous_scene);
+  const details = sceneSwitch ? 'The bridge reuses a verified private target where possible. Any new keypad assignment is read back.' +
+    (changes.some(c => c.mode === 'scene') ? '\n\n' + KEYPAD_SCENE_NOTE : '') : 'Each button is written once and then read back.';
+  if (!confirm(`Save these button changes to ${dev(id)?.name || 'the keypad'}?\n\n${changes.map(c => keypadChangeText(id, c)).join('\n')}\n\n${details} Nothing is retried automatically.`)) return;
   keypadSaves.set(id, {busy:true, message:'Sending changes…', job:null, instance:S.status.instance}); renderSoon();
   try {
     const result = await api('/api/keypad/save', {target:id, revision:v.revision, changes});
-    keypadSaves.set(id, {busy:true, message:'Save accepted. Writing and checking each button.', job:result.job_id, instance:S.status.instance});
+    const message = sceneSwitch ? 'Save accepted. Checking each button.' : 'Save accepted. Writing and checking each button.';
+    keypadSaves.set(id, {busy:true, sceneSwitch, message, job:result.job_id, instance:S.status.instance});
   } catch (e) {
     // Only the bridge's explicit refusals prove that nothing was sent.
     const refused = e.details?.operation_started === false || e.status === 400 || e.status === 501;
@@ -982,7 +1009,7 @@ function keypadSaveStatus(id) {
   } else if (save.busy && save.job && job?.id === save.job && job.state !== 'running') {
     save.busy = false;
     if (job.state === 'completed') {
-      save.message = 'All changes saved and verified by reading the keypad back.'; keypadDrafts.delete(id);
+      save.message = save.sceneSwitch ? 'Changes saved on the bridge with verified keypad targets.' : 'All changes saved and verified by reading the keypad back.'; keypadDrafts.delete(id);
     } else if (job.state === 'not_started' && job.operation_started === false) {
       save.message = 'Save not started. ' + (job.message || '');
     } else if (progress?.state === 'stopped') {
@@ -998,6 +1025,7 @@ function keypadSaveStatus(id) {
 function keypadEditorHtml(d, v) {
   const id = d.avion_id, busy = keypadSaves.get(id)?.busy === true || keypadSaves.get(id)?.review === true, dup = keypadDuplicate(id);
   const groups = lightingGroups().filter(g => g.group_id >= 256 && g.group_id <= 24575).sort((a, b) => a.name.localeCompare(b.name));
+  const scenes = keypadScenes();
   const rows = (v.slots || []).map(row => {
     if (!keypadRowEditable(row)) return `<div class="kp-row"><span class="kp-n">Button ${esc(row.slot)}</span><span class="muted">${esc(keypadAssignmentText(row))} (cannot be changed here)</span></div>`;
     const c = keypadChoice(id, row);
@@ -1007,12 +1035,19 @@ function keypadEditorHtml(d, v) {
       <select id="kpM${row.slot}" class="inp kp-mode" aria-label="Button ${esc(row.slot)} control" onchange="setKeypadChoice(${id},${row.slot},'mode',this.value)" ${busy ? 'disabled' : ''}>
         <option value="native" ${c.mode === 'native' ? 'selected' : ''}>Direct group</option>
         <option value="ha" ${c.mode === 'ha' ? 'selected' : ''} ${keypadHaAvailable(row) && keypadMqttReady() ? '' : 'disabled'}>Home Assistant</option>
+        ${feat('scenes') || c.mode === 'scene' ? `<option value="scene" ${c.mode === 'scene' ? 'selected' : ''} ${keypadHaAvailable(row) && scenes.length ? '' : 'disabled'}>Scene via bridge</option>` : ''}
         <option value="unassigned" ${c.mode === 'unassigned' ? 'selected' : ''}>Unused</option></select>
-      ${c.mode === 'native' ? `<select id="kpG${row.slot}" class="inp kp-group" aria-label="Button ${esc(row.slot)} group" onchange="setKeypadChoice(${id},${row.slot},'group',this.value)" ${busy ? 'disabled' : ''}><option value="0" ${c.group ? '' : 'selected'} disabled>Choose a group</option>${options.map(g => `<option value="${g.group_id}" ${g.group_id === c.group ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
+      ${c.mode === 'scene' ? `<select id="kpS${row.slot}" class="inp kp-group" aria-label="Button ${esc(row.slot)} scene" onchange="setKeypadChoice(${id},${row.slot},'scene_id',this.value)" ${busy || !scenes.length ? 'disabled' : ''}>
+        ${!scenes.some(s => s.id === c.scene_id) ? `<option value="" selected disabled>${c.scene_id ? esc(keypadSceneText(c.scene_id)) + ' · unavailable' : 'Choose a scene'}</option>` : ''}
+        ${scenes.map(s => `<option value="${esc(s.id)}" ${s.id === c.scene_id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+        <span class="kp-note hint">${c.scene_id === row.scene_id && row.scene_result ? ({sent:'Last recall sent.',busy:'Last press skipped while busy.',unconfirmed:'Last recall unconfirmed.'}[row.scene_result] || '') : ''}</span>` :
+      c.mode === 'native' ? `<select id="kpG${row.slot}" class="inp kp-group" aria-label="Button ${esc(row.slot)} group" onchange="setKeypadChoice(${id},${row.slot},'group',this.value)" ${busy ? 'disabled' : ''}><option value="0" ${c.group ? '' : 'selected'} disabled>Choose a group</option>${options.map(g => `<option value="${g.group_id}" ${g.group_id === c.group ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>
       <select id="kpL${row.slot}" class="inp kp-level" aria-label="Button ${esc(row.slot)} brightness" onchange="setKeypadChoice(${id},${row.slot},'preset',this.value)" ${busy || !c.group ? 'disabled' : ''}>${presets.map(([raw, label]) => `<option value="${raw}" ${raw === c.preset ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>` : c.mode === 'ha' ? '<span class="kp-note hint">Uses a Home Assistant automation. No direct light control.</span>' : ''}</div>`;
   }).join('');
   const n = keypadChanges(id).length;
   return `<div class="kp-edit">${rows}
+    ${(v.slots || []).some(row => keypadChoice(id,row).mode === 'scene') ? `<p class="hint">${KEYPAD_SCENE_NOTE}</p>` :
+      feat('scenes') && !scenes.length ? '<p class="hint">Verify a scene in Scenes to assign it to a button.</p>' : ''}
     ${dup ? `<p class="hint">${esc(gName(dup))} is chosen for more than one button. Each button needs its own group.</p>` : ''}
     <p><button class="btn primary" onclick="saveKeypad(${id})" ${keypadSaveAllowed(id) ? '' : 'disabled'}>${n ? `Save ${n} change${n === 1 ? '' : 's'}` : 'Save changes'}</button></p>
     ${d.product_type === 126 ? '<p class="hint">Battery keypad: follow each wake prompt while reading and saving. Several wakes may be needed per button.</p>' : ''}
@@ -1049,7 +1084,7 @@ function expireAccessoryPrompt(id) {
   clearTimeout(accessoryPromptTimers.get(id));
   accessoryPromptTimers.set(id, setTimeout(() => {
     accessoryPromptTimers.delete(id);
-    if (accessorySetupProgress(id)) { expireAccessoryPrompt(id); return; }
+    if (accessorySetupProgress(id) || anyplacePhaseText(id)) { expireAccessoryPrompt(id); return; }
     // Open text fields deliberately defer drawer rendering. Remove only this
     // stale instruction so it cannot keep asking for input after status expires.
     document.querySelectorAll(`[data-accessory-progress="${id}"]`).forEach(node => node.remove());
@@ -1057,6 +1092,11 @@ function expireAccessoryPrompt(id) {
   }, Math.max(1, 15000 - (Date.now() - snapshotAt))));
 }
 function accessorySetupPrompt(id) {
+  const anyplace = dev(id)?.product_type === 81 ? anyplacePhaseText(id) : '';
+  if (anyplace) {
+    expireAccessoryPrompt(id);
+    return `<p data-accessory-progress="${id}" role="status" aria-live="polite"><strong>${esc(anyplace)}</strong></p>`;
+  }
   const progress = accessorySetupProgress(id);
   if (!progress) {
     if (accessoryPromptTimers.has(id)) { clearTimeout(accessoryPromptTimers.get(id)); accessoryPromptTimers.delete(id); }
@@ -1298,17 +1338,20 @@ function sameDimmerBaseline(a, b) {
 const dimmerUnassigned = baseline => baseline?.target === 0;
 const dimmerNeverConfigured = id => { const v = keypadView(id), c = v?.control_configuration;
   return !!v && !v.imported_ha_control && !v.observed_target && !c?.configured && c?.state !== 'needs_review'; };
-// An Accessory dimmer with a destination on record: the bridge reviews from that record, no tap.
+// A verified Anyplace record can replace a pre-review tap, never the wake or confirmation.
 const dimmerKnownTarget = id => { const v = keypadView(id), c = v?.control_configuration;
-  return !!v && dev(id)?.product_type === 91 && !v.imported_ha_control &&
-    (c?.configured === true || c?.reason === 'destination_removed'); };
+  return !!v && !v.imported_ha_control && (dev(id)?.product_type === 91
+    ? c?.configured === true || c?.reason === 'destination_removed'
+    : dev(id)?.product_type === 81 && c?.configured === true && c.review_from_record === true &&
+      (!v.observed_target || v.observed_target.target === c.group)); };
 function dimmerControlReviewValid(r) {
   const choice = dimmerControlChoice(), v = r && keypadView(r.id);
   return !!r?.preview && dimmerControlReview === r && r.instance === S.status.instance &&
     dev(r.id)?.product_type === r.model && dimmerControlReady(r.id, choice.mode) &&
     choice.mode === r.choice.mode && choice.group === r.choice.group && Date.now() < r.deadline &&
     (dimmerUnassigned(r.preview.baseline) ? !v?.observed_target
-      : r.preview.recorded === true ? r.model === 91
+      : r.preview.recorded === true ? r.model === 91 || (r.model === 81 && dimmerKnownTarget(r.id) &&
+        v.control_configuration.group === r.preview.baseline.target)
       : sameDimmerBaseline(v?.observed_target?.baseline, r.preview.baseline)) &&
     (choice.mode === 'ha' || dimmerDestinationValid(choice.group, r.model));
 }
@@ -1401,6 +1444,8 @@ async function previewDimmerControl() {
       : choice.mode === 'native' ? `Reviewed: direct control of ${destName(choice.group)}${directLight ? ' (single light, experimental)' : ''}. Confirm now, then test the dimmer.`
       : keypadView(r.id)?.imported_ha_control ? `This will replace native target #${result.baseline.target} with a dedicated Home Assistant target. Confirm, then tap On once if prompted.`
       : 'Reviewed: Home Assistant control. An HA automation is required; this change does not create one.';
+    if (r.model === 81 && !dimmerUnassigned(result.baseline))
+      r.message += ' After confirming, wait for the Wake-Up prompt, then tap On when asked.';
   } catch (e) { r.preview = null; r.message = 'No change sent. ' + e.message; }
   finally { r.busy = false; if (dimmerControlReview === r) updateDimmerControlReview(); }
 }
@@ -1413,13 +1458,14 @@ function confirmDimmerControl() {
 }
 function dimmerControlDetails(d, v) {
   const id = d.avion_id, current = v.control_configuration, request = accessoryRequests.get(id);
-  const phase = d.product_type === 81 ? anyplacePhaseText(id) : '';
-  const setupPrompt = d.product_type === 91 ? accessorySetupPrompt(id) : '';
+  const setupPrompt = accessorySetupPrompt(id);
+  const anyplaceRunning = d.product_type === 81 && S.status.jobs?.[id]?.state === 'running' &&
+    Object.prototype.hasOwnProperty.call(S.status.jobs[id], 'progress');
   const imported = v.imported_ha_control === true;
   const differentTarget = imported && current.configured && v.observed_target && v.observed_target.target !== current.group;
   const removedName = current.group ? (current.direct_light ? `the light #${current.group}` : `group #${current.group}`) : 'its destination';
   const verifyDirect = current.state === 'needs_review' && current.reason === 'missing_direct_address';
-  const status = verifyDirect
+  const status = anyplaceRunning ? '' : verifyDirect
     ? `<p><strong>Verify direct control of ${esc(destName(current.group))}</strong></p>
        <p>${!S.status.mesh_ready ? 'Wait for Bluetooth to connect.' : S.status.pending_transactions
           ? 'Finish the pending operation first.' : 'Tap On or Off once on the wall dimmer. The light will switch normally.'}
@@ -1439,15 +1485,14 @@ function dimmerControlDetails(d, v) {
   const otherSetup = fresh && (v.actions?.setup_native?.enabled || v.actions?.setup_ha?.enabled ||
     !v.actions?.configure_control?.enabled) ? `<div class="row">${d.product_type === 91 ? `<button class="btn" onclick="openAccessoryNativeSetup(${id})" ${accessoryAllowed(id,'setup_native') ? '' : 'disabled'}>Set up direct control</button>` : ''}
       <button class="btn" onclick="${d.product_type === 81 ? 'openAnyplaceSetup' : 'openAccessorySetup'}(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up Home Assistant control</button></div>` : '';
-  return `<div class="sec"><h4>${d.product_type === 81 ? 'Anyplace dimmer' : 'Accessory Dimmer'} control</h4>${d.product_type === 91 ? `<div data-accessory-progress-host="${id}">${setupPrompt}</div>` : ''}${status}
+  return `<div class="sec"><h4>${d.product_type === 81 ? 'Anyplace dimmer' : 'Accessory Dimmer'} control</h4><div data-accessory-progress-host="${id}">${setupPrompt}</div>${status}
     ${imported && current.configured && !differentTarget ? '' : `<button class="btn primary" onclick="openDimmerControl(${id})" ${accessoryAllowed(id,'configure_control') ? '' : 'disabled'}>${imported ? 'Switch to Home Assistant only' : verifyDirect ? 'Change assignment instead' : current.configured ? 'Change control mode or group' : dimmerNeverConfigured(id) || current.reason === 'destination_removed' ? 'Choose what it controls' : 'Choose control from observed input'}</button>`}
     ${fresh && otherSetup ? (v.actions?.configure_control?.enabled
       ? `<details class="sec"><summary>Other setup options</summary>${otherSetup}</details>`
       : otherSetup) : ''}
-    ${v.actions?.configure_control?.enabled !== true ? `<p class="hint">${esc(ACCESSORY_REASONS[v.actions?.configure_control?.reason] || 'Control editing is not available for this controller yet.')}</p>` : ''}
-    ${phase ? `<p role="status">${esc(phase)}</p>` : ''}
-    ${request && !(request.pending && setupPrompt) ? `<p role="status">${esc(request.message)}</p>${setupFollowUp(request, current.state === 'needs_review')}` : ''}
-    <p class="hint">${verifyDirect ? 'No setup or save button is needed to verify the light.' : imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : d.product_type === 91 ? 'After a change, the bridge finishes when the dimmer confirms it, or when you tap On once if it doesn’t. Then test On, Off and dimming. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
+    ${!anyplaceRunning && v.actions?.configure_control?.enabled !== true ? `<p class="hint">${esc(ACCESSORY_REASONS[v.actions?.configure_control?.reason] || 'Control editing is not available for this controller yet.')}</p>` : ''}
+    ${request && !anyplaceRunning && !(request.pending && setupPrompt) ? `<p role="status">${esc(request.message)}</p>${setupFollowUp(request, current.state === 'needs_review')}` : ''}
+    <p class="hint">${anyplaceRunning ? 'Keep the dimmer nearby. Wait for each prompt before pressing a button.' : verifyDirect ? 'No setup or save button is needed to verify the light.' : imported && current.configured && !differentTarget ? 'Test On, Off and dimming with your Home Assistant automation.' : setupPrompt ? 'Follow the setup instructions above. Stored assignment readback is unavailable.' : d.product_type === 91 ? 'After a change, the bridge finishes when the dimmer confirms it, or when you tap On once if it doesn’t. Then test On, Off and dimming. Stored assignment readback is unavailable.' : 'After a change, tap On once and release; the change finishes when the bridge sees that tap. Then test On, Off and dimming. Stored assignment readback is unavailable.'}</p></div>`;
 }
 
 function accessoryDetails(d, v) {
@@ -1490,10 +1535,23 @@ function confirmAnyplaceSetup() {
 }
 function anyplacePhaseText(id) {
   const r = accessoryRequests.get(id), job = S.status.jobs?.[id];
-  if (!r?.pending || r.model !== 81 || r.action !== 'setup_ha' || r.instance !== S.status.instance ||
-      !r.job || job?.id !== r.job || job.state !== 'running') return '';
+  if (!managementFresh() || job?.state !== 'running' || dev(id)?.product_type !== 81 ||
+      typeof job.id !== 'string' || !job.id || typeof S.status.instance !== 'string' || !S.status.instance) return '';
+  let phase;
+  if (Object.prototype.hasOwnProperty.call(job, 'progress')) {
+    const p = job.progress;
+    if (!p || p.instance !== S.status.instance || p.target !== id || p.product_id !== 81 || p.job_id !== job.id ||
+        !['anyplace_setup','anyplace_control','anyplace_recovery'].includes(p.operation) || !S.status.mesh_ready) return '';
+    phase = p.phase;
+  } else {
+    // Older bridges only expose this phase for setup started in the current tab.
+    if (!r?.pending || r.model !== 81 || r.action !== 'setup_ha' || r.instance !== S.status.instance ||
+        job.id !== r.job) return '';
+    phase = S.status.anyplace_progress?.[id];
+  }
   return {waiting_for_wake:'Press the small Wake-Up button on the bottom once now. Wait for the next prompt.',
-    observing:'Wake received. Use On, Off or the slider now so the bridge can observe the assigned target.'}[S.status.anyplace_progress?.[id]] || '';
+    checking_target:'Press On once now so the bridge can check the current target.',
+    observing:'Wake received. Use On, Off or the slider now so the bridge can observe the assigned target.'}[phase] || '';
 }
 function anyplaceDetails(d, v) {
   if (v.control_configuration) return dimmerControlDetails(d, v);
@@ -1509,11 +1567,11 @@ function anyplaceDetails(d, v) {
       : `<button class="btn primary" onclick="openAnyplaceSetup(${id})" ${accessoryAllowed(id,'setup_ha') ? '' : 'disabled'}>Set up experimental HA control</button>
       <p class="hint">${esc(!mqtt ? 'Connect MQTT in Settings before HA setup.' : reason === 'model_setup_disabled'
         ? 'Experimental Anyplace HA setup is not enabled on this bridge.' : ACCESSORY_REASONS[reason] || 'For a factory-reset spare freshly paired with this bridge. Physical qualification is still required.')}</p>`}
-    ${phase ? `<p role="status" aria-live="polite"><strong>${esc(phase)}</strong></p>` : ''}
+    <div data-accessory-progress-host="${id}">${accessorySetupPrompt(id)}</div>
     ${!configured ? `<details><summary>Direct group control</summary><p>Changes the dimmer’s direct lighting group. This is separately gated and still requires physical testing.</p>
       <button class="btn" onclick="openAccessoryNative(${d.avion_id})" ${accessoryAllowed(d.avion_id,'assign_native_target') ? '' : 'disabled'}>Choose group or light</button>
       <p class="hint">${esc(ACCESSORY_REASONS[v.actions?.assign_native_target?.reason] || 'Observe the current target, then review the group change.')}</p></details>` : ''}
-    ${r ? `<div role="status" aria-live="polite"><p>${esc(r.message)}</p>${setupFollowUp(r, v.anyplace_ha?.state === 'needs_review')}</div>` : ''}
+    ${r && !phase ? `<div role="status" aria-live="polite"><p>${esc(r.message)}</p>${setupFollowUp(r, v.anyplace_ha?.state === 'needs_review')}</div>` : ''}
     <p class="hint">The original assignment is unknown. Stored assignment reads, clear and automatic restoration are unavailable.</p></div>`;
 }
 
@@ -1620,12 +1678,12 @@ function batteryDetails(d, v) {
     : ACCESSORY_REASONS[v.actions?.setup_ha?.reason] || 'Setup fills only unused buttons. Battery commissioning still needs physical testing.';
   return `<div class="sec"><h4>Battery keypad control</h4>
     <p>Close the HALO app. Press the bottom Power/Off button only when prompted. Setup keeps existing button assignments.</p>
-    ${!v.assignment_read_back && v.cached_mapping?.status === 'cached' ? `<p><strong>Using saved button mappings.</strong> HA buttons ${v.cached_mapping.slots.map(row => row.slot).join(', ')} can publish named events after a restart. These assignments have not been read in this connection.</p><p class="hint">Wake and read before editing. A button swap made outside this bridge may not be detected from presses alone. Inventory changes disable saved mappings until another successful read.</p>` : !v.assignment_read_back ? '<p>No usable saved button mapping. Wake and read assignments to enable named button events. Verified, bridge-owned HA button mappings can then be saved for future restarts.</p>' : ''}
+    ${!v.assignment_read_back && v.cached_mapping?.status === 'cached' ? `<p><strong>Using saved button mappings.</strong> ${v.cached_mapping.slots.map(row => row.scene_id ? 'Button ' + row.slot + ' · Scene via bridge · ' + esc(keypadSceneText(row.scene_id)) : 'Button ' + row.slot + ' · Home Assistant').join('<br>')}. These assignments have not been read in this connection.</p><p class="hint">Wake and read before editing. A button swap made outside this bridge may not be detected from presses alone. Inventory changes disable saved mappings until another successful read.</p>` : !v.assignment_read_back ? '<p>No usable saved button mapping. Wake and read assignments to enable named button events. Verified, bridge-owned HA button mappings can then be saved for future restarts.</p>' : ''}
     ${phase ? `<p role="status" aria-live="polite"><strong>${esc(phase)}</strong></p>` : ''}
     <button class="btn primary" onclick="openBatterySetup(${d.avion_id})" ${batterySetupAllowed(d.avion_id) ? '' : 'disabled'}>Set up unused buttons for HA</button>
     <p class="hint">${esc(reason)}</p>
     ${r ? `<div role="status" aria-live="polite"><p>${esc(r.message)}</p>${r.review ? opsReviewButton(r.transaction) : ''}</div>` : ''}
-    <p class="hint">Read the buttons to choose Direct group, Home Assistant or Unused for each editable button. HA button actions require MQTT and a Home Assistant automation.</p></div>`;
+    <p class="hint">Read the buttons to choose Direct group, Home Assistant${feat('scenes') ? ', Scene via bridge' : ''} or Unused for each editable button. HA button actions require MQTT and a Home Assistant automation.</p></div>`;
 }
 
 /* ---------- controller details ---------- */
@@ -1678,9 +1736,9 @@ function controllerDetails(d) {
     ${d.product_type === 91 ? accessoryDetails(d, v) : ''}
     ${d.product_type === 81 ? anyplaceDetails(d, v) : ''}
     ${d.product_type === 126 ? batteryDetails(d, v) : ''}
-    <p>${event ? `Last observed input${inputTime ? ' at '+esc(inputTime) : ''}: ${esc(event.event_type)}${event.button ? ' · button '+esc(event.button) : ''}${event.brightness !== undefined ? ' · level '+esc(event.brightness)+'/255' : ''}${event.target ? ' · target '+esc(event.target) : ''}. This is observed behavior, not stored assignment proof.` : 'No controller input observed in this connection yet.'}</p>
+    <p>${event ? `Last observed input${inputTime ? ' at '+esc(inputTime) : ''}: ${esc(event.event_type)}${event.button ? ' · button '+esc(event.button) : ''}${event.brightness !== undefined ? ' · level '+esc(event.brightness)+'/255'+(d.product_type === 81 ? ' ('+pct(event.brightness)+'%)' : '') : ''}${event.target ? ' · target '+esc(event.target) : ''}. This is observed behavior, not stored assignment proof.` : 'No controller input observed in this connection yet.'}</p>
     ${[126,127].includes(d.product_type) ? `<p>${v.assignment_read_back ? 'Button assignments verified in this connection.' : 'Stored assignments have not been read back.'}</p>` : ''}
-    ${keypadEditorVisible(d.avion_id) ? keypadEditorHtml(d, v) : (v.slots || []).map(row => `<p>Button ${esc(row.slot)}: ${row.status === 'unused' ? 'Unused' : `${esc(row.status.replaceAll('_',' '))} · ${esc(gName(row.target))} · preset ${esc(row.preset)}/255`}</p>`).join('')}
+    ${keypadEditorVisible(d.avion_id) ? keypadEditorHtml(d, v) : (v.slots || []).map(row => `<p>Button ${esc(row.slot)}: ${row.assignment_mode === 'scene' ? esc(keypadAssignmentText(row)) : row.status === 'unused' ? 'Unused' : `${esc(row.status.replaceAll('_',' '))} · ${esc(gName(row.target))} · preset ${esc(row.preset)}/255`}</p>`).join('')}
     ${keypadEditorNotice(d.avion_id)}
     ${keypadSaveStatus(d.avion_id)}
     ${[126,127].includes(d.product_type) ? `<button class="btn" onclick="readController(${d.avion_id})" ${controllerReadAllowed(d.avion_id) ? '' : 'disabled'}>Read button assignments</button>` : ''}
@@ -2231,6 +2289,7 @@ function pairingClaimText(claim) {
     verifying:'Wake received. Checking the encrypted pairing reply; do not start another pairing.'}[progress[0].phase] || claim.msg;
 }
 function wizRows() { return Object.values(S.wiz.found).sort((a, b) => a.first - b.first); }
+const catalogLoads = [90, 94, 97, 167];
 const pairable = () => S.status?.pairing?.models ??
   (S.status?.bootstrap?.needs_first_claim && !S.status.bootstrap.automatic ? [93] : S.caps.features.pairable_types || [93, 134]);
 const pairingRemaining = () => S.status?.pairing?.attempts_remaining ?? Infinity;
@@ -2245,7 +2304,8 @@ function rowReady(f) {
   return S.wiz.searchComplete === true && !f.ambiguous && rowSeenState(f) !== 'old' &&
     typeof f.uuid === 'string' && /^[a-f0-9]{32}$/.test(f.uuid) && /[1-9a-f]/.test(f.uuid) &&
     Number.isInteger(f.uuid_hash) && f.uuid_hash >= 0 && f.uuid_hash <= 0xffffffff &&
-    !!rowType(f) && pairable().includes(rowType(f));
+    !!rowType(f) && pairable().includes(rowType(f)) &&
+    (!catalogLoads.includes(rowType(f)) || f.detected_product_type === rowType(f));
 }
 function viewAdd() {
   if (!feat('pair_lights')) return `<div class="view-head"><div><h2>Add devices</h2></div></div><p class="muted">Pairing isn't available on this bridge.</p>`;
@@ -2272,7 +2332,7 @@ function viewAdd() {
       ${w.searching ? `<button class="btn" onclick="S.wiz.stop=true;toast('Stopping after this round')">Stop after this round</button>` : `<button class="btn" onclick="startSearch(true)">Search again</button>`}</div>
     ${w.error ? `<p class="err">${esc(w.error)}</p>` : ''}
     <div class="found">${rows.map(foundRow).join('') || `<p class="muted">${w.searching ? 'Listening…' : 'Nothing found. Keep an existing light powered nearby. Wake battery controllers or power up the intended unpaired lights, then search again.'}</p>`}</div>
-    <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center"><button class="btn" ${w.searching ? 'disabled' : ''} onclick="wizRows().forEach(f=>{if(rowReady(f))f.sel=true});render()">Select all</button>
+    <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;align-items:center"><button class="btn" ${w.searching ? 'disabled' : ''} onclick="wizRows().forEach(f=>{if(rowReady(f)&&!catalogLoads.includes(rowType(f)))f.sel=true});render()">Select all</button>
       <span class="muted small" style="flex:1">Only select devices you own. Nothing changes until you press Pair. Recently seen devices stay selectable for 5 minutes. The bridge checks each one again before pairing.</span>
       <button class="btn primary" ${ready && !w.searching ? '' : 'disabled'} onclick="confirmPair()">Pair ${ready} device${ready === 1 ? '' : 's'}</button></div>`;
   }
@@ -2303,7 +2363,11 @@ function foundRow(f) {
   let typeHtml;
   if (t) typeHtml = `<span class="badge ok">Detected</span> ${pairable().includes(t) ? '' : `<span class="small muted">Pairing ${esc(article(TYPE_NAMES[t] || 'device of this type'))} isn't available on this bridge yet.</span>`}`;
   else typeHtml = `<span class="badge warn">Not recognised</span> <select class="inp" style="width:auto;display:inline-block;padding:2px 6px;margin-top:4px" aria-label="Choose type" onchange="S.wiz.found[${key}].manual=+this.value||0;S.wiz.found[${key}].sel=!!+this.value;render()">
-      <option value="">Choose type…</option>${pairable().map(p => `<option value="${p}" ${f.manual === p ? 'selected' : ''}>${TYPE_NAMES[p]}</option>`).join('')}</select>${f.manual ? ' <span class="small muted">Chosen by you</span>' : ''}`;
+      <option value="">Choose type…</option>${pairable().filter(p => !catalogLoads.includes(p)).map(p => `<option value="${p}" ${f.manual === p ? 'selected' : ''}>${TYPE_NAMES[p]}</option>`).join('')}</select>${f.manual ? ' <span class="small muted">Chosen by you</span>' : ''}`;
+  if (catalogLoads.includes(t) && pairable().includes(t)) {
+    const load = t === 167 ? 'On/Off only.' : t === 97 ? 'HIWMA controls its own load. Check the label for HIWMA before pairing.' : 'On/Off and dimming.';
+    typeHtml += `<span class="badge warn">Experimental</span> <span class="small muted">${load} Select this device individually to pair.</span>`;
+  }
   return `<div class="found-row ${stale ? 'stale' : ''}"><input type="checkbox" aria-label="Select ${esc(f.hash_hex)}" ${f.sel && can ? 'checked' : ''} ${can && !S.wiz.searching ? '' : 'disabled'} onchange="S.wiz.found[${key}].sel=this.checked;render()">
     <span style="min-width:0"><b style="font-weight:500">${esc(t ? (TYPE_NAMES[t] || 'Type ' + t) : f.manual ? TYPE_NAMES[f.manual] : 'Unknown type')}</b> <span class="mono muted">${esc(f.hash_hex)}</span><br>${typeHtml}
     <br><span class="small muted">${esc(seenText)} · <span class="mono">vendor ${f.vendor_code ?? '?'} / product ${f.product_code ?? '?'}</span></span></span>
@@ -2370,6 +2434,7 @@ function confirmPair() {
   const manual = sel.filter(f => !f.detected_product_type).length;
   modal(`<h3>Pair ${sel.length} device${sel.length === 1 ? '' : 's'}?</h3>
   <p>${Object.entries(counts).map(([k, n]) => `${n} × ${esc(k)}`).join(', ')}${manual ? ` (${manual} chosen by you)` : ''}. Each one joins this bridge's mesh, one at a time. This changes each device's mesh configuration. Pairing a controller does not assign its buttons or enable Home Assistant events.</p>
+  ${sel.some(f => catalogLoads.includes(rowType(f))) ? '<p>Experimental pairing uses the advertised model. Confirm the device label before continuing. Group programming and native scenes are unavailable for these loads. Physical testing is still needed.</p>' : ''}
   ${sel.some(f => [81,91,126,127].includes(rowType(f))) ? '<p>Controller pairing and programming still need physical qualification on the Pi. Battery controllers must be awake. Configure assignments separately after pairing.</p>' : ''}
   ${sel.some(f => rowType(f) === 81) ? '<p>Anyplace pairing may ask for another wake after exchanging keys. When prompted, press the small Wake-Up button on the bottom once so the bridge can confirm the new key.</p>' : ''}
   ${sel.some(f => rowType(f) === 126) ? '<p>Battery keypad pairing asks for a wake after exchanging keys. When prompted, press the bottom Power/Off button on the keypad once so the bridge can confirm pairing.</p>' : ''}
@@ -2836,12 +2901,21 @@ function commandTimingCard() {
     session_changed:'Connection changed', expired:'Measurement ended', not_dispatched:'Not sent',
     dispatch_uncertain:'Send outcome uncertain'};
   const recent = Array.isArray(timing.recent) ? timing.recent : [];
+  const comparisons = timing.group_comparisons || [];
+  const traceName = r => r.scene_id ? 'Scene · ' + (sceneById(r.scene_id)?.name || '#' + r.target)
+    : (dev(r.target) || grp(r.target))?.name || 'Target ' + r.target;
   return `<div class="card"><h3>Control response times</h3>
     <p>Measured on this bridge. MQTT sent means the publish call finished; it does not measure when Home Assistant displays the change. Native timings start when the bridge hears the controller.</p>
-    ${recent.length ? `<div class="command-timings">${recent.map(r => `<details ${openCommandTimings.has(r.id) ? 'open' : ''} ontoggle="this.open ? openCommandTimings.add(${r.id}) : openCommandTimings.delete(${r.id})"><summary>${esc((dev(r.target) || grp(r.target))?.name || `Target ${r.target}`)} · ${esc({ui:'Bridge UI',mqtt:'MQTT',native:'Wall control',bridge:'Bridge'}[r.source] || r.source)} · ${esc(states[r.status] || r.status)}</summary>
+    ${comparisons.length ? `<h4>Group report spread</h4>
+      <p class="hint">Time between the first and last matching light reports for the same group and brightness. Polling and radio delays affect the result. It cannot measure visible stagger.</p>
+      ${comparisons.map(c => `<p><b>${esc(grp(c.target)?.name || 'Group ' + c.target)} · ${c.brightness ? pct(c.brightness) + '%' : 'Off'}</b><br>Wall control ${ms(c.wall_ms)} · Bridge ${ms(c.bridge_ms)}</p>`).join('')}` : ''}
+    ${recent.length ? `<div class="command-timings">${recent.map(r => `<details ${openCommandTimings.has(r.id) ? 'open' : ''} ontoggle="this.open ? openCommandTimings.add(${r.id}) : openCommandTimings.delete(${r.id})"><summary>${esc(traceName(r))} · ${esc({ui:'Bridge UI',mqtt:'MQTT',native:'Wall control',bridge:'Bridge',keypad:'Keypad via bridge'}[r.source] || r.source)} · ${esc(states[r.status] || r.status)}</summary>
       <dl class="kv"><dt>Waiting to send</dt><dd>${ms(r.queue_ms)}</dd><dt>Bluetooth send</dt><dd>${ms(r.dispatch_ms)}</dd>
-      <dt>First light report</dt><dd>${ms(r.first_report_ms)}</dd><dt>All requested readings</dt><dd>${ms(r.all_reports_ms)} · ${r.members_matched} of ${r.members} lights</dd>
-      <dt>MQTT sent</dt><dd>${ms(r.mqtt_sent_ms)}</dd><dt>MQTT queue</dt><dd>${ms(r.mqtt_queue_ms)}</dd><dt>MQTT publish call</dt><dd>${ms(r.mqtt_publish_call_ms)}</dd></dl>
+      <dt>First light report</dt><dd>${ms(r.first_report_ms)}</dd>
+      ${r.scene_id ? `<dt>First matching preset</dt><dd>${ms(r.first_match_ms)}</dd>` : ''}
+      <dt>All requested readings</dt><dd>${ms(r.all_reports_ms)} · ${r.members_matched} of ${r.members} lights</dd>
+      ${r.members > 1 ? `<dt>Matching report spread</dt><dd>${ms(r.report_spread_ms)}</dd>` : ''}
+      ${r.scene_id ? '' : `<dt>MQTT sent</dt><dd>${ms(r.mqtt_sent_ms)}</dd><dt>MQTT queue</dt><dd>${ms(r.mqtt_queue_ms)}</dd><dt>MQTT publish call</dt><dd>${ms(r.mqtt_publish_call_ms)}</dd>`}</dl>
       <p class="hint">Report and MQTT times are measured from command receipt. Matching reports are observations, not proof that a particular command caused them.</p></details>`).join('')}</div>` : '<p class="muted">No light commands measured since this bridge started.</p>'}
   </div>`;
 }
@@ -2887,6 +2961,16 @@ function viewDiagnostics() {
         ${row('Dropped on broker change', counts.broker_commands_dropped ?? 0)}</dl>
         ${st.last_error ? `<p class="hint">Last bridge error · ${esc(st.last_error)}</p>` : ''}
         <p class="hint">A quiet mesh can be normal. The bridge changes relays if repeated checks go unanswered.</p></div>
+      ${st.sequence_history?.admission_mode === 'backup_compatible_restore' ? `<div class="card"><h3>After restoring a backup</h3>
+        <p>Keep the original bridge stopped. Only one copy should control this mesh.</p>
+        <dl class="kv">
+          ${row('Fresh light readings', lights().filter(d => d.power_fresh && !d.power_last_known).length + ' of ' + lights().length)}
+          ${row('Lighting groups', lightingGroups().length)}
+          ${row('Controllers', controllers().length)}
+          ${S.sceneWorkflow?.enabled ? row('Scenes ready and fully checked', sceneItems().filter(s => sceneActivationReady(s) && !s.unchecked?.length).length + ' of ' + sceneItems().length) : ''}
+        </dl>
+        ${sceneItems().some(s => !sceneActivationReady(s) || s.unchecked?.length) && feat('scenes') ? `<p><button class="btn" onclick="go('scenes')">Review scenes</button></p>` : ''}
+        <p class="hint">Test a group and a controller if available. Check an existing Home Assistant entity if you use MQTT. Review scheduled backups on this Pi.</p></div>` : ''}
       <div class="card"><h3>Relay history</h3>
         ${past.length ? `<p>Last 12 completed connections, newest first</p><ul class="feed">${past.map(h => `<li>
           <time>${esc(new Date(h.ended_at * 1000).toLocaleTimeString())}</time><span class="ic">${I.gear}</span>
@@ -3128,9 +3212,9 @@ function applySnapshot(d) {
   S.synced = true;
   // The stream repeats the whole snapshot every second. Re-render only when something shown changed,
   // so open menus, focus and clicks are not interrupted.
-  const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending,
+  const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending, st.backup_schedule_problem, st.sequence_history?.admission_mode,
     S.view === 'diagnostics' ? [Math.floor((st.relay_health?.uptime_ms || 0)/8000), st.relay_health?.connections,
-      st.relay_health?.failures, st.mqtt_metrics?.counters, st.transport_dropped, st.command_timings?.recent?.map(t => [t.id,t.status])] : null,
+      st.relay_health?.failures, st.mqtt_metrics?.counters, st.transport_dropped, st.command_timings?.recent?.map(t => [t.id,t.status,t.members_matched,t.first_report_ms,t.all_reports_ms])] : null,
     S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
   if (sig !== lastSig) { lastSig = sig; renderSoon(); }
 }

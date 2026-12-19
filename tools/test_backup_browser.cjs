@@ -46,6 +46,54 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
  const preview=async(p)=>{await upload(p);await p.getByRole('button',{name:'Review backup',exact:true}).click();await p.getByRole('heading',{name:'Review this backup'}).waitFor();};
  const confirm=async(p)=>{for(const id of ['backupConfirmStopped','backupConfirmReplace','backupConfirmHistory'])if(await p.locator('#'+id).count())await p.locator('#'+id).check();};
  const posts=s=>s.calls.filter(c=>c.method==='POST');
+ for (const mobile of [true,false]) await scenario('backup-schedule-'+(mobile?'mobile':'desktop'),async(p,s)=>{
+  s.status.trusted_lan_backups=true;
+  s.status.schedule={enabled:false,day:-1,time:'03:00',keep:7,encrypted:false,mirror:false,files:[],revision:'first'};
+  s.handlers['POST /api/backup/schedule']=({body,send})=>{
+   const {password,...options}=body;
+   Object.assign(s.status.schedule,options,{encrypted:password===''?s.status.schedule.encrypted:!!password,revision:'saved',next_run:'2026-12-21T04:35:00Z'});
+   return send(s.status.schedule);
+  };
+  s.handlers['POST /api/backup/run']=({send})=>{
+   s.status.schedule.files=[{id:'copy-one',created_at:'2026-12-18T00:00:00Z',encrypted:true,copied:false}];
+   s.status.schedule.error='Saved on this Pi only. Check the mounted folder.';
+   return send(s.status.schedule);
+  };
+  s.handlers['POST /api/backup/download']=({send})=>send({filename:'saved.halobackup',archive:Buffer.from('demo saved copy').toString('base64')});
+  await p.locator('#backupRefresh').click();
+  await p.getByText('Edit schedule',{exact:true}).click();
+  await p.locator('#scheduleEnabled').check();
+  await p.locator('#scheduleDay').selectOption('0');
+  await p.locator('#scheduleTime').fill('04:35');
+  await p.locator('#scheduleKeep').fill('3');
+  assert(await p.locator('#schedulePassword').isHidden());
+  await p.locator('#scheduleMirror').check();
+  await p.locator('#schedulePassword').fill(password);
+  await p.locator('#scheduleConfirm').fill(password+'x');
+  await p.getByRole('button',{name:'Save schedule'}).click();
+  assert.equal(posts(s).length,0);
+  await p.locator('#scheduleConfirm').fill(password);
+  await p.evaluate(()=>render());
+  assert.equal(await p.locator('#scheduleConfirm').inputValue(),password);
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await p.getByRole('button',{name:'Save schedule'}).click();
+  await p.getByText('Schedule saved.',{exact:true}).waitFor();
+  assert.deepEqual(posts(s).at(-1).body,{enabled:true,day:0,time:'04:35',keep:3,mirror:true,password,revision:'first'});
+  assert.equal(await p.locator('#schedulePassword').inputValue(),'');
+  await p.getByText('Edit schedule',{exact:true}).click();
+  await p.locator('#scheduleKeep').fill('4');
+  await p.getByRole('button',{name:'Save schedule'}).click();
+  await p.getByText('Schedule saved.',{exact:true}).waitFor();
+  assert.deepEqual(posts(s).at(-1).body,{enabled:true,day:0,time:'04:35',keep:4,mirror:true,password:'',revision:'saved'});
+  await p.locator('#scheduleRun').click();
+  await p.getByText(/Saved on this Pi only/).waitFor();
+  assert.deepEqual(posts(s).at(-1).body,{revision:'saved'});
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  const download=p.waitForEvent('download');
+  await p.locator('#scheduleDownload').click();
+  assert.equal((await download).suggestedFilename(),'saved.halobackup');
+  assert.deepEqual(posts(s).at(-1).body,{id:'copy-one'});
+ },{mobile});
  await scenario('trusted-lan-optional-backup-password',async(p,s)=>{
   s.status.trusted_lan_backups=true;
   await p.locator('#backupRefresh').click();

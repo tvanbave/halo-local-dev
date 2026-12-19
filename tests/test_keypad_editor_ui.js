@@ -289,5 +289,23 @@ const D = '({avion_id:40001})';
   assert.deepEqual(f.run('keypadChanges(40001)'),[]);
   ok('Uncertain HA save stays locked until an explicit successful fresh read');
 
+  f=fixture({features:{keypad_edit:true,scenes:true}});
+  f.state.sceneWorkflow={enabled:true,scenes:[{name:'Evening',id:'evening',status:'ready',activation_ready:true}]};
+  const first=f.state.controllerViews[0].slots[0];
+  Object.assign(first,{assignment_mode:'scene',scene_id:'evening',ha_owned:true,ha_available:true});
+  assert.deepEqual(f.run('keypadChanges(40001)'),[]);
+  f.run("setKeypadChoice(40001,1,'mode','ha')");
+  assert.deepEqual(JSON.parse(JSON.stringify(f.run('keypadChanges(40001)'))),
+    [{slot:1,mode:'ha',previous_scene:'evening'}]);
+  first.scene_id='gone'; // same hardware revision, another browser changed the local link
+  assert.deepEqual(f.run('keypadChanges(40001)'),[]);
+  assert(f.run(`keypadEditorHtml(${D},keypadView(40001))`).includes('Unavailable scene'));
+  f.run("setKeypadChoice(40001,1,'scene_id','evening')");
+  assert.deepEqual(JSON.parse(JSON.stringify(f.run('keypadChanges(40001)'))),
+    [{slot:1,mode:'scene',scene_id:'evening',previous_scene:'gone'}]);
+  f.state.sceneWorkflow.scenes[0].unchecked=[40002];
+  assert.equal(f.run('keypadSaveAllowed(40001)'),false);
+  ok('Scene switches carry the reviewed previous choice and reject stale drafts or unchecked scenes');
+
   console.log(JSON.stringify({passed:true, checks:passed}));
 })().catch(e => { console.error(e); process.exit(1); });

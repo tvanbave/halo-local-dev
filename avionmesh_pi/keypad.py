@@ -6,6 +6,7 @@ import json
 
 from .protocol import integer
 from .battery_mapping import BatteryMappingCache
+from .keypad_scenes import check_scene, save_route, slot_scene
 from .keypad_ownership import owned_targets, reservation, used_targets, validate_managed
 
 
@@ -380,7 +381,8 @@ class KeypadService:
                 or (product_id is not None and device.product_id != product_id)):
             raise ValueError('Managed HA editing requires the model editor and authoritative inventory')
 
-    def _plan(self, target, table, slot, mode, group, brightness, *, used=None, ha_target=None):
+    def _plan(self, target, table, slot, mode, group, brightness, *, used=None, ha_target=None,
+              scene_id=None, previous_scene=None):
         """Resolve a reviewed destination without reserving anything or using the radio."""
         r = self.runtime
         groups = {g['group_id']: g for g in r.store.inventory()['groups']}
@@ -391,13 +393,22 @@ class KeypadService:
             raise ProtectedAssignmentRefused('Protected assignment requires its managed lifecycle')
         if mode == 'native' and (group not in groups or groups[group]['protected']):
             raise ValueError('Expected known native group')
+        if slot_scene(r.store, target, slot, row['target']) != previous_scene:
+            raise ValueError('The saved button scene changed. Refresh and review the assignment.')
+        if mode == 'scene':
+            check_scene(r, scene_id)
+        elif scene_id is not None:
+            raise ValueError('Only Scene via bridge accepts a scene')
         managed = None
-        if mode == 'ha' or owned:
+        if mode in ('ha', 'scene') or owned:
             self._require_managed_editor(target)
             managed = {'mode': mode, 'old': owned['reservation'] if owned else None, 'new': None}
-        if mode == 'ha':
+        if mode in ('ha', 'scene'):
+            if mode == 'scene':
+                managed['scene_id'] = scene_id
             if group is not None or brightness is not None:
-                raise ValueError('Home Assistant mode chooses its own target and preset')
+                raise ValueError('Home Assistant mode chooses its own target and preset' if mode == 'ha'
+                                 else 'Scene via bridge chooses its own target and preset')
             if owned:
                 chosen = row['target']
                 managed['new'] = owned['reservation']
@@ -415,7 +426,8 @@ class KeypadService:
             plan = plan_edit(table, slot, mode, group, brightness)
         return plan, managed
 
-    async def apply(self, target, slot, mode, group, brightness, revision, *, allowed_models=(), _resume_id=None, _ha_target=None):
+    async def apply(self, target, slot, mode, group, brightness, revision, *, allowed_models=(),
+                    _resume_id=None, _ha_target=None, scene_id=None, previous_scene=None):
         r = self.runtime
         device = r.core.devices.get(target)
         if device is None or device.product_id not in allowed_models or device.product_id not in (126, 127):
@@ -430,6 +442,22 @@ class KeypadService:
         async with r.operation:
             generation = r.generation
             battery = device.product_id == 126
+            if not _resume_id and (mode == 'scene' or previous_scene is not None):
+                # A scene and HA can use the same verified private destination.
+                # Switching between them on that target is atomic and local.
+                current = r.core.controllers.bindings.get(target)
+                if not current or current['revision'] != revision:
+                    raise ValueError('Read the keypad again before changing scene control')
+                plan, managed = self._plan(target, current, slot, mode, group, brightness,
+                    ha_target=_ha_target, scene_id=scene_id, previous_scene=previous_scene)
+                if not plan['changed']:
+                    if r.store.bindings().get(target) != current or not managed or not managed['new']:
+                        raise ValueError('The private button target is no longer verified')
+                    with r.store.transaction():
+                        save_route(r.store, target, slot, managed)
+                    r.keypad_scenes.last.pop((target, slot), None)
+                    r.emit(r.discovery())
+                    return {'changed': previous_scene != scene_id, 'verified': True, 'local_only': True}
             self.invalidate(target)
             before = await self.verified_rounds(target, battery)
             if before["revision"] != revision:
@@ -450,7 +478,8 @@ class KeypadService:
                     None if proposed['target'] == 65535 else proposed['target'],
                     None if proposed['target'] == 65535 else proposed['level'])
             else:
-                plan, managed = self._plan(target, before, slot, mode, group, brightness, ha_target=_ha_target)
+                plan, managed = self._plan(target, before, slot, mode, group, brightness,
+                    ha_target=_ha_target, scene_id=scene_id, previous_scene=previous_scene)
             if not plan["changed"]:
                 r.store.save_binding(target, before)
                 r.core.controllers.bindings[target] = before
@@ -512,6 +541,8 @@ class KeypadService:
                         self._require_managed_editor(target, product_id=device.product_id)
                         receipt = next(j for j in r.store.journals() if j['id'] == identifier)
                         validate_managed(r.store, target, receipt['detail'])
+                        if managed['mode'] == 'scene':
+                            check_scene(r, managed['scene_id'])
                 try:
                     reply = await r.exchange(command,
                         lambda p: p.crypto_source == target and p.opcode == 115
@@ -562,8 +593,10 @@ class KeypadService:
                     receipt = next(j for j in r.store.journals() if j['id'] == identifier)
                     validate_managed(r.store, target, receipt['detail'])
                     r.store.save_binding(target, actual)
+                    save_route(r.store, target, slot, managed)
                     r.store.db.execute("UPDATE journals SET status='verified' WHERE id=?", (identifier,))
                 r.core.controllers.bindings[target] = actual
+                r.keypad_scenes.last.pop((target, slot), None)
                 self.remember_binding(target, actual)
                 self.progress[target] = "verified"
                 r.emit(r.discovery())
@@ -597,7 +630,8 @@ class KeypadService:
             raise ValueError("Expected one to four button changes")
         seen, ordered = set(), []
         for change in changes:
-            if not isinstance(change, dict) or set(change) - {"slot", "mode", "group", "brightness"}:
+            if not isinstance(change, dict) or set(change) - {
+                    "slot", "mode", "group", "brightness", "scene_id", "previous_scene"}:
                 raise ValueError("Invalid button change")
             slot = change.get("slot")
             if type(slot) is not int or slot in seen:
@@ -614,22 +648,26 @@ class KeypadService:
                                         change.get("brightness"))
             if level is not None and type(level) is not int:
                 raise ValueError("Preset must be a whole number")
-            plan, managed = self._plan(target, working, slot, mode, group, level, used=used)
-            if plan["changed"]:
+            scene, previous = change.get('scene_id'), change.get('previous_scene')
+            plan, managed = self._plan(target, working, slot, mode, group, level, used=used,
+                                       scene_id=scene, previous_scene=previous)
+            if plan["changed"] or scene != previous:
                 if managed and managed['new'] and managed['new'] != managed['old']:
                     reservations += 1
                     if len(groups) + reservations > 128:
                         raise ValueError('Inventory group capacity exceeded')
                 working = replace_slot(working, slot, bytes.fromhex(plan["desired"]))
                 steps.append({"slot": slot, "mode": mode, "group": group, "brightness": level,
-                              **({'ha_target': managed['new']['group_id']} if mode == 'ha' else {})})
+                              **({'ha_target': managed['new']['group_id']} if mode in ('ha', 'scene') else {}),
+                              **({'scene_id': scene, 'previous_scene': previous} if scene or previous else {})})
         return steps, working
 
     async def apply_many(self, target, changes, revision, *, allowed_models=()):
         """Apply several button changes one at a time; stop at the first that is not verified.
 
-        Every button is its own journaled, fully read-back edit. A later button is
-        never started after an earlier one fails, and nothing is retried.
+        Each radio edit has a journal and full readback. Changes that reuse
+        a verified private target update only the local route. A later button
+        never starts after an earlier one fails, and nothing is retried.
         """
         r = self.runtime
         device = r.core.devices.get(target)
@@ -650,7 +688,8 @@ class KeypadService:
                 try:
                     result = await self.apply(target, step["slot"], step["mode"], step["group"],
                                               step["brightness"], current["revision"], allowed_models=allowed_models,
-                                              _ha_target=step.get('ha_target'))
+                                              _ha_target=step.get('ha_target'), scene_id=step.get('scene_id'),
+                                              previous_scene=step.get('previous_scene'))
                 except BaseException:
                     # Without an open receipt, no setter left the bridge for this button.
                     open_receipt = any(j["target"] == target for j in r.store.journals(pending=True))
@@ -684,7 +723,8 @@ class KeypadService:
         unused = desired['target']==65535
         mode = journal['detail'].get('managed', {}).get('mode', 'unassigned' if unused else 'native')
         return await self.apply(journal['target'],slot,mode,
-            None if unused or mode == 'ha' else desired['target'],None if unused or mode == 'ha' else desired['level'],checkpoint['revision'],
+            None if unused or mode in ('ha','scene') else desired['target'],
+            None if unused or mode in ('ha','scene') else desired['level'], checkpoint['revision'],
             allowed_models=allowed_models,_resume_id=identifier)
 
     async def reconcile(self, identifier):
@@ -727,8 +767,10 @@ class KeypadService:
                 return {"verified": False, "requires_review": True, "write_retried": False}
             with r.store.transaction():
                 r.store.save_binding(target, actual)
+                save_route(r.store, target, detail['slot'], detail.get('managed'))
                 r.store.db.execute("UPDATE journals SET status='verified' WHERE id=? AND status='uncertain'", (identifier,))
             r.core.controllers.bindings[target] = actual
+            r.keypad_scenes.last.pop((target, detail['slot']), None)
             self.remember_binding(target, actual)
             r.emit(r.discovery())
             return {"verified": True, "write_retried": False}

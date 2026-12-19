@@ -8,7 +8,7 @@ from .identity import (advertised_identity, ping_token, wired_reset_profile,
                        bootstrap_reset_profile, pre_key_claim_profile, rl4_public_key_claim_profile, a19_pre_address_claim_profile,
                        anyplace_public_key_claim_profile, rl4_pre_network_key_claim_profile,
                        anyplace_pre_network_key_claim_profile, no_key_claim_profile, owner_reset_claim_profile,
-                       BATTERY_MODELS)
+                       BATTERY_MODELS, CATALOG_LOADS, completed_catalog_claim)
 from .association import (AssociationError, Association, MASP_RESPONSE_OPCODES, discovery_request,
                           open_envelope, uuid_hash)
 from .bridge import CONTROLLERS, LIGHTS, Bridge, load_devices
@@ -261,6 +261,12 @@ class Commissioning:
         uuid_bytes = self._identity(identity)
         bootstrap = getattr(r, 'bootstrap', None)
         first_bootstrap = bootstrap is not None and bootstrap.needs_first_claim
+        advertised = advertised_identity(identity)['candidate_model']
+        if product in CATALOG_LOADS or advertised in CATALOG_LOADS:
+            if advertised != product or setup_requested:
+                raise ClaimValidationError('The detected HALO load must match its catalog model. Controller setup is unavailable.')
+            if first_bootstrap or not any(d.product_id in LIGHTS for d in r.core.devices.values()):
+                raise ClaimValidationError('Pair a supported light first to establish the mesh.')
         automatic_bootstrap = first_bootstrap and getattr(bootstrap, 'automatic', False) is True
         direct_bootstrap = first_bootstrap and not automatic_bootstrap
         if direct_bootstrap:
@@ -644,6 +650,9 @@ class Commissioning:
                 or journal['detail'].get('association_complete') is not True
                 or journal['detail'].get('inventory_complete') is not True):
             raise ValueError('A durable completed association checkpoint is required')
+        if (journal['detail'].get('product_id') in CATALOG_LOADS
+                and not completed_catalog_claim(journal['detail'])):
+            raise ValueError('A complete matching HALO load association is required')
         if r.operation.locked() or not r.mesh_ready or any(j['id']!=identifier for j in r.store.journals(pending=True)):
             raise RuntimeError('Resolve competing operations first')
         target=journal['target']

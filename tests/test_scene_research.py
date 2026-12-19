@@ -75,6 +75,17 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(row['value_raw'], 7)
         self.assertEqual(row['slot'], 2)
 
+    def test_possible_keypad_insert_is_evidence_only(self):
+        row = scene.describe_scene_packet(packet('023000004d0200072008', address=40002))
+        self.assertEqual(row['kind'], 'keypad_scene_insert_candidate')
+        self.assertEqual([row[k] for k in ('slot', 'target_reference_raw', 'value_raw',
+                                          'correlation_token_raw')], [2, 7, 8, 77])
+        self.assertFalse(row['semantics_verified'])
+        for raw in ('023000004d0200072008ff', '023000004d02000720', '023000004d2200072008',
+                    '023000004d02012308ff', '023000004d2200000000', '053000004d0200072008'):
+            self.assertIsNone(scene.describe_scene_packet(packet(raw, address=40002)))
+        self.assertIsNone(scene.describe_scene_packet(packet('023000004d0200072008')))
+
     def test_count_is_reported_not_accepted_as_complete_backup(self):
         row = scene.describe_scene_packet(packet('0422000114', source=40002))
         self.assertEqual(row['reported_count_raw'], 1)
@@ -256,6 +267,16 @@ class EspCaptureTests(unittest.TestCase):
         self.assertEqual(row['sequence'], 101)
         self.assertEqual(row['received_ms'], 101)
         self.assertEqual(row['flags_raw'], 1)
+
+    def test_possible_scene_assignment_visible_only_for_complete_frame(self):
+        source = esp_capture()
+        source[2].update(mcp_source=40002, payload='023000004d0200072007')
+        result = scene.inspect_esp_capture(source)
+        self.assertEqual(result['counts'], {'keypad_scene_insert_candidate': 1})
+        self.assertFalse(result['programming_supported'])
+        source[2].update(original_length=11, truncated=True)
+        source[-2].update(truncated=1)
+        self.assertFalse(scene.inspect_esp_capture(source)['observations'])
 
     def test_local_tx_never_forges_sequence_authentication_or_remote_success(self):
         result = scene.inspect_esp_capture(esp_capture(local=True))

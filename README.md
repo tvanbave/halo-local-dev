@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Development build 0.5.0.dev106" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev106-orange">
+  <img alt="Development build 0.5.0.dev107" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev107-orange">
   <img alt="Runs on Raspberry Pi" src="https://img.shields.io/badge/runs%20on-Raspberry%20Pi-c51a4a">
   <img alt="Local control, no cloud login for daily use" src="https://img.shields.io/badge/control-local%2C%20no%20cloud%20login-2c68a8">
   <img alt="Licence LGPL-3.0-only" src="https://img.shields.io/badge/licence-LGPL--3.0--only-blue">
@@ -33,7 +33,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Development build: 0.5.0.dev106.** This build is for experienced testers, not
+> **Development build: 0.5.0.dev107.** This build is for experienced testers, not
 > a one-click replacement for the app. Full hardware parity and unattended recovery
 > are still being tested; read [Hardware status](#hardware-status) before you rely on it.
 > HALO Local is not an official Cooper Lighting or Avi-on product, and it is not
@@ -66,9 +66,11 @@
   can switch HALO lights directly over Bluetooth, or be handed to **Home Assistant**.
   There each press is an event that can trigger any automation: HALO lights, lights
   from other brands, or anything else Home Assistant controls.
-- **Keep a full backup.** Download a full `.halobackup` in Settings,
-  then review it on this bridge or an empty replacement Pi without re-pairing lights.
-  The workflow is offline-tested; physical restore acceptance is pending. Read the
+- **Recall a scene from a keypad.** Choose **Scene via bridge** for a numbered
+  button. The Pi needs to be running. Home Assistant and MQTT can be offline.
+- **Keep a full backup.** Download a full `.halobackup` in Settings or schedule
+  daily or weekly backups. An optional encrypted copy can go to a mounted folder.
+  Restore on an empty replacement Pi has passed offline tests. Read the
   [backup guide](docs/BACKUP.md), including the limits of older backups.
 - **Careful with your mesh.** Uncertain writes are never retried by refreshes or
   reconnects. Incomplete operations wait for you to review them.
@@ -200,7 +202,7 @@ on real hardware.
 | Home Assistant | Configure MQTT in **Settings** and share selected devices and groups. |
 | Existing networks | On a new installation, import an existing HALO Home / Avi-on network key, devices and groups. Later syncs review compatible inventory updates on that same network. |
 | Removal | Remove lights and controllers with dependency review and verification; cloud-imported lights also require physical confirmation. Remove a group and verify each light leaves it. Remove scene presets or forget their bridge records. [Removal options](docs/SETUP.md#removing-lights-controllers-groups-and-scenes). |
-| Diagnostics | Open **Settings → Open diagnostics** to check connection uptime, relay history, command response times and communication errors. |
+| Diagnostics | Open **Settings → Open diagnostics** for connection history, post-restore checks, scene response times and comparisons of group reports. |
 | Bridge updates | Check for public dev builds in **Settings → Bridge updates**. Enable the Pi updater once to install a release from the browser. [Setup instructions](docs/INSTALL.md#update-from-settings). |
 | Backup & restore | Fresh installations support LAN backups and restores with optional file encryption. Review and restore on this bridge or an empty replacement Pi. Preserves paired identities and MQTT discovery identifiers; physical acceptance is pending. [Backup guide](docs/BACKUP.md). |
 | Safety | Review incomplete operations explicitly; uncertain writes are not retried by refreshes or reconnects. |
@@ -214,7 +216,8 @@ on real hardware.
 | Wired scene keypad (127) | Four buttons, native and HA events, restart tested | More installations and recovery cases |
 | HIWAC Accessory Dimmer (91) | Native and HA power/held dimming tested | Changing existing targets/modes across devices. Switching a cloud-imported dimmer to HA-only control has passed offline tests and awaits a physical check. |
 | Battery scene keypad (126) | Four HA mappings and cached events after restart tested | HA automation, longer sleep/wake and the shorter setup sequence on hardware |
-| HALO Anyplace dimmer (81) | Commissioning and HA power tested | Slider, native mode, sleep/wake and restart |
+| HALO Anyplace dimmer (81) | Commissioning and HA power tested. Slider direction, wake prompts and assignment recovery tested offline | Physical checks of slider, native mode, sleep/wake and restart |
+| Lamp dimmer (90), light adapter (94), smart dimmer (97), smart switch (167) | Experimental pairing with a matching advertisement on an established mesh. See [setup](docs/SETUP.md#experimental-lights) | All hardware checks |
 
 **Known limitations**
 
@@ -227,7 +230,8 @@ on real hardware.
   accepted on real hardware.
 - A pause when activating scenes from Off remains under investigation; the same
   behaviour was observed through HALO Home.
-- Assigning native scenes to keypad buttons is not implemented yet.
+- **Scene via bridge** is experimental. Programming a keypad to recall a scene
+  while the Pi is offline still needs a verified programming capture.
 
 ## Naming a batch of lights
 
@@ -373,7 +377,7 @@ that was sent the same invented keypad and dimmer.
 
 Remaining work includes broader scene qualification, battery keypad and Anyplace
 acceptance, longer outage and recovery testing, physical replacement-Pi restore
-acceptance, scheduled backups and keypad scene assignment. See the [roadmap](docs/ROADMAP.md).
+acceptance, network backup checks and Pi-independent keypad scene assignment. See the [roadmap](docs/ROADMAP.md).
 
 ## Documentation
 

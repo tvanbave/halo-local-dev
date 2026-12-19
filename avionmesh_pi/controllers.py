@@ -51,6 +51,14 @@ class ControllerRouter:
 
     def decode(self, packet, product, now):
         p = packet.payload
+        # The Anyplace Wake-Up message is not a slider move. Break the stream
+        # without dropping the sequence floor or inferring a direction on wake.
+        if product == 81 and packet.opcode == 115 and len(p) == 7 and p[:2] == b"\x0b\x1c":
+            source = packet.crypto_source
+            previous = self.native_baselines.get(source)
+            if previous is None or 0 < ((packet.sequence - previous[0]) & 0xffffff) < 0x800000:
+                self.native_baselines[source] = (packet.sequence, None, now)
+            return None
         if (product == 91 and packet.crypto_source in self.local_modes and packet.opcode == 115
                 and len(p) == 4 and p[:2] == b"\x01\x0a"):
             source, sequence, level, transaction = packet.crypto_source, packet.sequence, p[3], p[2]
@@ -78,7 +86,8 @@ class ControllerRouter:
             source, level = packet.crypto_source, event["brightness"]
             previous = self.native_baselines.get(source)
             target = event.get("target")
-            if previous and (self.native_targets.get(source) != target or now - previous[2] > 10000):
+            if previous and ((self.native_targets.get(source) != target and previous[1] is not None)
+                             or now - previous[2] > 10000):
                 previous = None
             if previous:
                 old_sequence, old_level, old_time = previous

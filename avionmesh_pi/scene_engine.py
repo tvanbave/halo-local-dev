@@ -124,9 +124,12 @@ class SceneEngine:
         for j in pending:
             if j['detail']['scene_id'] not in existing and j['detail'].get('desired'):
                 rows.append(copy.deepcopy(j['detail']['desired']))
+        # Compare all rows against one snapshot for this synchronous status read.
+        # Dispatch still rechecks the live inventory before each radio send.
+        context = self._proof_context() if rows else None
         for row in rows:
-            ready = self._leased(row) and row.get('owner') == self._owner()
-            row['ownership_valid'] = row.get('owner') == self._owner()
+            row['ownership_valid'] = row.get('owner') == context['owner']
+            ready = row['ownership_valid'] and self.leases.get(row['id']) == self._stamp(row, context)
             row['members_available'] = all(self.r.core.devices.get(m['target']) is not None and
                 self.r.core.devices[m['target']].product_id in COLOR_LIGHTS for m in row['members'])
             row['set_aside'] = row['id'] in aside
@@ -216,16 +219,18 @@ class SceneEngine:
         return hashlib.sha256(json.dumps({'owner': self._owner(),
             'inventory': self.r.store.inventory()}, sort_keys=True).encode()).hexdigest()
 
-    def _stamp(self, row):
+    def _proof_context(self):
         # These are verified persistent presets, not connection-local state.
         # Names, rooms, group labels and sharing cannot change a radio preset.
         inventory = self.r.store.inventory()['devices']
         identities = sorted((d['device_id'], d['product_id']) for d in inventory)
         runtime_ids = sorted((d.device_id, d.product_id) for d in self.r.core.devices.values())
-        return hashlib.sha256(json.dumps({'schema': 1, 'owner': self._owner(),
-            'devices': identities, 'runtime_devices': runtime_ids,
-            'scene': {k: row[k] for k in ('id', 'owner', 'reference', 'members')}},
-            sort_keys=True).encode()).hexdigest()
+        return {'schema': 1, 'owner': self._owner(), 'devices': identities, 'runtime_devices': runtime_ids}
+
+    def _stamp(self, row, context=None):
+        proof = dict(context if context is not None else self._proof_context())
+        proof['scene'] = {k: row[k] for k in ('id', 'owner', 'reference', 'members')}
+        return hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
 
     def _grant(self, row):
         self.leases[row['id']] = self._stamp(row)
@@ -253,7 +258,8 @@ class SceneEngine:
 
     def _available(self, transaction=None):
         r = self.r
-        if any(row.get('owner') != self._owner() for row in self._rows()):
+        owner = self._owner()
+        if any(row.get('owner') != owner for row in self._rows()):
             raise RuntimeError('Saved scenes belong to a different admitted mesh')
         if not r.capabilities.get('native_scenes', True): raise ValueError('Native scenes disabled')
         if r.capabilities.get('inventory_complete') is not True:
@@ -289,10 +295,13 @@ class SceneEngine:
         refs.update(j['detail']['reference'] for j in self._pending())
         # A set-aside operation or forgotten scene may have left presets behind.
         refs.update(e['reference'] for e in self._aside())
-        for snapshot in self.r.store.bindings().values():
+        # Restart invalidates live button identity, not the keypad's physical
+        # program. Even stale scene rows must protect both possible references.
+        from .keypad_ownership import stored_tables
+        for snapshot in stored_tables(self.r.store).values():
             for slot in snapshot.get('slots', []):
                 if slot.get('flags', 0) & 0x20:
-                    refs.add(slot.get('target'))
+                    refs.update((slot.get('target'), slot.get('level')))
         return refs
 
     def _token(self, target):
@@ -873,8 +882,12 @@ class SceneEngine:
         return {'scene_id': scene_id, 'forgotten': True, 'write_sent': False,
                 'reference_reserved': True, 'reference': row['reference']}
 
-    async def activate(self, scene_id, *, admission=None, recall_profile='halo_app'):
+    async def activate(self, scene_id, *, admission=None, recall_profile='halo_app',
+                       source='ui', received_ms=None):
         started = time.monotonic()
+        timings = getattr(self.r, 'command_timings', None)
+        if timings is not None and received_ms is None:
+            received_ms = timings.clock()
         async with self._admit() as (generation, identity):
             row = self._require(scene_id); self._present(row)
             if not self._leased(row):
@@ -882,6 +895,8 @@ class SceneEngine:
             self._fence(generation, identity)
             before_send = time.monotonic()
             admission_started = admission_finished = None
+            if timings is not None:
+                trace = timings.start_scene(row, source=source, received_ms=received_ms)
             def admit_recall():
                 nonlocal admission_started, admission_finished
                 admission_started = time.monotonic()
@@ -890,9 +905,19 @@ class SceneEngine:
                 if not self._leased(row):
                     raise RuntimeError('Scene changed before activation; verify saved settings first')
                 if admission: admission()
+                if timings is not None:
+                    timings.dispatch(trace)
                 admission_finished = time.monotonic()
-            await self.r.send(candidate_recall(row['reference'], profile=recall_profile), generation=generation, admission=admit_recall)
+            try:
+                await self.r.send(candidate_recall(row['reference'], profile=recall_profile),
+                                  generation=generation, admission=admit_recall)
+            except BaseException:
+                if timings is not None:
+                    timings.failed(trace)
+                raise
             submitted = time.monotonic()
+            if timings is not None:
+                timings.sent(trace)
             callback = getattr(self.r, 'scene_activated', None)
             if callback:
                 try: callback(row)

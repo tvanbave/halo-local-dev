@@ -36,8 +36,10 @@ def _signature(journal):
 
 
 def _groups(engine):
-    journals = engine.r.store.journals()
+    journals = engine.r.store.journals(kind='scene')
     candidates = [j for j in journals if _ambiguous(j)]
+    if not candidates:
+        return []
     claimed = set()
     for newer in journals:
         d = newer.get('detail', {})

@@ -62,14 +62,85 @@ Wait for active pairing or programming to finish. If the bridge reports that it
 is busy, let that work complete before starting another download. Downloading a
 backup does not change the lights or their native assignments.
 
-A backup left only on the same SD card will not help if that card fails. Browser
-downloads are manual in this build: scheduled backups, remote backup destinations
-and a final-transfer **Move to another Pi** action are not implemented yet.
+A backup left only on the same SD card cannot help if that card fails. Download
+a copy to another device or enable the encrypted second copy described below.
+
+## Scheduled backups
+
+Schedules start **off**. On the running bridge, open **Settings → Backup & restore
+→ Scheduled backups → Edit schedule**.
+
+1. Enable **Make automatic full backups** and choose every day or a weekday.
+   The time stays fixed in UTC. The form shows today’s local equivalent and
+   the saved schedule displays the next run in your browser’s time zone.
+2. Choose 1–30 copies to keep. The default is seven on each destination.
+   Choose encryption and supply a separate password of 12–256 characters.
+   A local copy can be passwordless only where trusted-LAN backups are enabled.
+3. Choose **Save schedule**. **Back up now using saved schedule** checks your
+   setup immediately. Refresh backup status to see the latest result.
+4. Select a file in **Copies on this Pi** and choose **Download selected copy**.
+   Use that file with **Review backup** to check the contents before you need it.
+   Reviewing alone does not restore anything.
+
+The scheduler checks for due work every 30 seconds and waits for the bridge
+to be idle. After downtime it makes one catch-up backup. It verifies each new
+archive before rotating older scheduled files on that destination. Other files
+and manual downloads are outside rotation. Storage errors appear in backup
+status. Correct the problem and run the saved schedule again, or wait until
+the next scheduled time.
+
+The password for unattended encryption is stored in the Pi’s private
+`backup-schedule.json` file in the original state directory. Protect the Pi and
+its data volume. The web interface never returns this password. Leave both
+password fields blank when editing an encrypted schedule to keep the existing
+password. Disabling the schedule removes the saved password and keeps existing
+files. Keep your own record of each password somewhere separate.
+
+The schedule, its password and its catalogue stay on this Pi across restarts
+and in-place restores. They are excluded from portable archives. Set up a new
+schedule after restoring to a replacement Pi.
+
+### Optional second copy on network storage
+
+The bridge writes to a mounted directory on the Pi. Raspberry Pi OS handles
+the share login. Keep the share credentials on the host. Off-Pi copies require
+encryption.
+
+1. Mount your share on the Pi and dedicate an existing writable directory to
+   this bridge, for example `/mnt/halo-backups`. Verify the share is mounted
+   before proceeding. The container writes as UID and GID 65532. Grant this
+   identity permission to create, read, rename and remove its files.
+2. Mark the directory once so the bridge can detect a missing mount. For a
+   share mounted directly at this example path, run on the Pi as a user with
+   write access.
+
+   ```sh
+   mountpoint -q /mnt/halo-backups &&
+     printf '%s\n' 'HALO Local' > /mnt/halo-backups/.halo-local-backups
+   ```
+
+3. In the bridge installation’s `.env`, set `HALO_BACKUP_MOUNT=/mnt/halo-backups`.
+   Recreate the bridge using `docker compose up -d --no-build --pull never bridge`
+   or `docker compose -f compose.bluetooth.yaml up -d --no-build --pull never bridge`
+   with the bundled Bluetooth stack. Use a current checkout and installed image.
+4. Enable **Also save an encrypted copy to a mounted folder**. Set the backup
+   password, save, then run once. Verify the new file on the share and review
+   it from a second computer. Configure the host to mount the share before
+   starting Docker.
+
+The bridge saves a local archive first. If it cannot verify a network copy, it
+keeps the local file and reports a warning. Check the mount and marker, recreate
+the bridge after remounting if necessary, and run the schedule to produce a
+new pair of copies. Previously missed files are not automatically copied.
+A timed-out write might still reach the share. Files left outside the catalogue
+by a power interruption or a timed-out copy are preserved for manual review.
+Offline tests use a temporary folder to simulate the share. Test your own mount
+before relying on it.
 
 ## Restore onto a replacement Pi
 
 1. Install HALO Local on the replacement using the [installation guide](INSTALL.md).
-   Use dev69 or a compatible newer build. Leave its first-run setup unconfigured:
+   Use the backup’s version or a compatible newer build. Leave first-run setup unconfigured.
    do not create a new mesh or import a cloud network first.
 2. Stop the original bridge and leave it off. Any other bridge using a copy of its
    saved installation must also remain off. Restore does not remotely stop them.
