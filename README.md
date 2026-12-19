@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Development build 0.5.0.dev107" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev107-orange">
+  <img alt="Development build 0.5.0.dev108" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev108-orange">
   <img alt="Runs on Raspberry Pi" src="https://img.shields.io/badge/runs%20on-Raspberry%20Pi-c51a4a">
   <img alt="Local control, no cloud login for daily use" src="https://img.shields.io/badge/control-local%2C%20no%20cloud%20login-2c68a8">
   <img alt="Licence LGPL-3.0-only" src="https://img.shields.io/badge/licence-LGPL--3.0--only-blue">
@@ -33,7 +33,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Development build: 0.5.0.dev107.** This build is for experienced testers, not
+> **Development build: 0.5.0.dev108.** This build is for experienced testers, not
 > a one-click replacement for the app. Full hardware parity and unattended recovery
 > are still being tested; read [Hardware status](#hardware-status) before you rely on it.
 > HALO Local is not an official Cooper Lighting or Avi-on product, and it is not
@@ -70,8 +70,12 @@
   button. The Pi needs to be running. Home Assistant and MQTT can be offline.
 - **Keep a full backup.** Download a full `.halobackup` in Settings or schedule
   daily or weekly backups. An optional encrypted copy can go to a mounted folder.
-  Restore on an empty replacement Pi has passed offline tests. Read the
-  [backup guide](docs/BACKUP.md), including the limits of older backups.
+  For a planned move, [pause the old Pi and download a final backup](docs/BACKUP.md#transfer-to-a-replacement-pi).
+  Restore on an empty replacement Pi has passed offline tests.
+- **Check bridge health.** Settings shows uptime, the current Bluetooth relay,
+  MQTT status, fresh light readings and pending operations. It also reminds you
+  when a backup is due. Updates started in Settings from dev108 onward keep
+  the last three pre-update backups on the Pi.
 - **Careful with your mesh.** Uncertain writes are never retried by refreshes or
   reconnects. Incomplete operations wait for you to review them.
   During a Bluetooth reconnect, the page keeps previous readings marked **Last known**
@@ -204,7 +208,7 @@ on real hardware.
 | Removal | Remove lights and controllers with dependency review and verification; cloud-imported lights also require physical confirmation. Remove a group and verify each light leaves it. Remove scene presets or forget their bridge records. [Removal options](docs/SETUP.md#removing-lights-controllers-groups-and-scenes). |
 | Diagnostics | Open **Settings → Open diagnostics** for connection history, post-restore checks, scene response times and comparisons of group reports. |
 | Bridge updates | Check for public dev builds in **Settings → Bridge updates**. Enable the Pi updater once to install a release from the browser. [Setup instructions](docs/INSTALL.md#update-from-settings). |
-| Backup & restore | Fresh installations support LAN backups and restores with optional file encryption. Review and restore on this bridge or an empty replacement Pi. Preserves paired identities and MQTT discovery identifiers; physical acceptance is pending. [Backup guide](docs/BACKUP.md). |
+| Backup & restore | Fresh installations support LAN backups and restores with optional file encryption. Review and restore on this bridge or an empty replacement Pi. Restores paired identities and MQTT discovery identifiers. A physical transfer test is pending. [Backup guide](docs/BACKUP.md). |
 | Safety | Review incomplete operations explicitly; uncertain writes are not retried by refreshes or reconnects. |
 | Phone and desktop | Use the desktop/mobile page for commissioning, controller settings and recovery. |
 

@@ -128,13 +128,40 @@ class RestoredWholeServiceTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp=wire.WholeServiceTests.asyncSetUp
 
     async def test_fresh_setup_restore_controls_original_light_and_group_without_pairing(self):
+        await self._replace(transfer=False)
+
+    async def test_transfer_stops_live_workers_before_download_and_replacement(self):
+        await self._replace(transfer=True)
+
+    async def _replace(self, *, transfer):
         self.runtime.store.set('native_scenes_v1',[{'id':'restored-scene','reference':1,'name':'Restored scene',
             'owner':self.runtime.scene_engine._owner(),'members':[{'target':40002,'brightness':128,'kelvin':4000}],
             'exposed':True}])
         self.runtime.store.set('device_rooms',{'40001':'Lab','40002':'Lab'})
         before_inventory=copy.deepcopy(self.runtime.store.inventory());old_owner=self.runtime.scene_engine._owner()
-        async with self.http.post('/api/backup/create',json={'password':PASSWORD}) as response:
-            self.assertEqual(response.status,200);backup=await response.json()
+        if transfer:
+            async with self.http.get('/api/backup/status') as response:
+                revision = (await response.json())['transfer_revision']
+            async with self.http.post('/api/backup/transfer',
+                    json=dict(revision=revision, confirm_pause=True)) as response:
+                self.assertEqual(response.status, 202, await response.text())
+            await eventually(lambda: len(self.sites) == 2 and self.sites[-1]._server)
+            self.assertTrue(all(not client.is_connected for client in self.relay.clients))
+            self.assertIsNone(self.runtime.store.db)
+            self.assertFalse(self.runtime.mqtt_ready)
+            self.assertEqual(len(self.runtimes), 1)
+            port = self.sites[-1]._server.sockets[0].getsockname()[1]
+            async with ClientSession(base_url='http://127.0.0.1:'+str(port),
+                                     headers={'Authorization':'Bearer '+self.token}) as paused:
+                async with paused.get('/api/transfer/status') as response:
+                    revision = (await response.json())['revision']
+                async with paused.post('/api/transfer/export',
+                        json=dict(revision=revision, password=PASSWORD)) as response:
+                    self.assertEqual(response.status, 200, await response.text())
+                    backup = await response.json()
+        else:
+            async with self.http.post('/api/backup/create',json={'password':PASSWORD}) as response:
+                self.assertEqual(response.status,200);backup=await response.json()
         original_discovery=json.loads(self.broker.retained['homeassistant/light/wire_lab_40002/config'])
         await stop_service_task(self.task)
         self.assertTrue(all(not client.is_connected for client in self.relay.clients))

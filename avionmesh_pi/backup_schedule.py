@@ -14,10 +14,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 
 from .backup_manager import BackupManagerError, fail, fsync_dir, replace_json, write_private
-from .installation_backup import MAX_ARCHIVE_BYTES, _password
+from .installation_backup import MAX_ARCHIVE_BYTES, _password, _version, decode_backup, encode_backup
 
 MIRROR = Path('/halo-backups')
 MARKER = '.halo-local-backups'
@@ -135,6 +136,118 @@ def _rotate(folder, records, keep, remote=False):
     fsync_dir(folder)
 
 
+class UpdateCopies:
+    """Independent of the schedule. The private passwords never enter API responses."""
+    KEEP = 3
+    UNAVAILABLE = 'Check the private pre-update backup folder and catalogue on the Pi.'
+
+    def __init__(self, root):
+        self.folder = root / 'pre-update-backups'
+        self.path = root / 'pre-update-backups.json'
+        self.files = []
+        self.error = None
+        try:
+            self.files = self._catalogue()
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            self.error = self.UNAVAILABLE
+
+    def _catalogue(self):
+        if not self.path.is_symlink() and not self.path.exists():
+            return []
+        rows = json.loads(_read(self.path, 16384, private=True))
+        if type(rows) is not list or len(rows) > self.KEEP + 1:
+            raise ValueError('Invalid pre-update copy list')
+        for row in rows:
+            if set(row) != {'id', 'created_at', 'version', 'target', 'password', 'sha256'}:
+                raise ValueError('Invalid pre-update record')
+            _filename(row)
+            _version(row['version'])
+            _version(row['target'])
+            _password(row['password'])
+            if not re.fullmatch('[0-9a-f]{64}', row['sha256']):
+                raise ValueError('Invalid pre-update checksum')
+        if len({row['id'] for row in rows}) != len(rows):
+            raise ValueError('Duplicate pre-update backup')
+        return rows
+
+    def status(self):
+        return dict(keep=self.KEEP, error=self.error,
+                    files=[{k:r[k] for k in ('id', 'created_at', 'version', 'target')} for r in self.files])
+
+    def _commit(self, rows):
+        replace_json(self.path, rows)
+        if self._catalogue() != rows:
+            raise ValueError('Pre-update catalogue verification failed')
+        self.files = rows
+
+    def _trim(self):
+        if len(self.files) > self.KEEP:
+            _rotate(self.folder, self.files, self.KEEP)
+            self._commit(self.files[:self.KEEP])
+
+    def _save(self, record, archive):
+        if self._catalogue() != self.files:
+            raise ValueError('Pre-update catalogue changed')
+        # Finish any interrupted rotation before growing the catalogue again.
+        self._trim()
+        _save(self.folder, record, archive)
+        try:
+            _verified(self.folder, record)
+            self._commit([record, *self.files])
+        except (ValueError, OSError):
+            # A failed catalogue write would leave a copy without its password.
+            # Only remove this exact newly written archive when the catalogue
+            # demonstrably did not advance. Never touch an altered file.
+            path = self.folder / _filename(record)
+            if self._catalogue() == self.files and _read(path, MAX_ARCHIVE_BYTES, private=True) == archive:
+                path.unlink()
+                fsync_dir(self.folder)
+            raise
+        self._trim()
+
+    async def save(self, manager, target):
+        if not getattr(manager.runtime, 'maintenance', False) or manager.lock.locked() or manager.review is not None:
+            fail('backup_busy', 'Finish the current backup or restore before updating.')
+        async with manager.lock:
+            try:
+                password = secrets.token_urlsafe(32)
+                archive, decoded = await manager.full_archive(password, False, during_update=True)
+                record = dict(id=secrets.token_hex(16), created_at=decoded['created_at'],
+                              version=decoded['version'], target=_version(target), password=password,
+                              sha256=hashlib.sha256(archive).hexdigest())
+                await asyncio.to_thread(self._save, record, archive)
+                self.error = None
+            except Exception:
+                self.error = 'Could not verify a pre-update copy. Check storage and permissions before updating.'
+                raise
+
+    def export(self, record, password):
+        _check_folder(self.folder, False)
+        decoded = decode_backup(_verified(self.folder, record), record['password'])
+        # Never export an old bridge login, even if the owner's access mode changed.
+        settings = dict(decoded['settings'], api_token=secrets.token_urlsafe(32))
+        archive = encode_backup(decoded['database'], settings, password, unencrypted=password is None,
+                                version=decoded['version'], created_at=decoded['created_at'])
+        decode_backup(archive, password)
+        return dict(filename=_filename(record), archive=base64.b64encode(archive).decode('ascii'))
+
+    async def download(self, manager, data):
+        plain = (set(data) == {'update_id', 'unencrypted'} and data['unencrypted'] is True
+                 and manager.trusted_lan_backups)
+        if not plain:
+            if set(data) != {'update_id', 'password'}:
+                fail('backup_file_protected', 'Use a password for this download.', 403)
+            _password(data['password'])
+        record = next((r for r in self.files if r['id'] == data['update_id']), None)
+        if not record:
+            fail('backup_file_missing', 'Refresh backup status to see current copies.', 404)
+        async with manager.lock:
+            try:
+                return await asyncio.to_thread(self.export, record, data.get('password'))
+            except (OSError, ValueError):
+                fail('backup_file_invalid', 'Could not verify this saved copy. Choose another one.')
+
+
 class BackupSchedule:
     def __init__(self, manager, clock=_utc):
         self.manager = manager
@@ -143,6 +256,7 @@ class BackupSchedule:
         root = Path(config.get('_installation_root', config['state_directory']))
         self.path = root / 'backup-schedule.json'
         self.folder = root / 'scheduled-backups'
+        self.updates = UpdateCopies(root)
         self.mirror = MIRROR
         self.running = False
         self._copy = None
@@ -174,11 +288,37 @@ class BackupSchedule:
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             self.issue = 'Check the backup schedule file and its private permissions on the Pi.'
 
+    def reminder(self):
+        # A local safety copy before an update cannot protect against SD card loss.
+        # Count regular exports and schedules separately from that retention policy.
+        try:
+            manual = self.manager.runtime.store.get('installation_last_backup')
+        except (ValueError, RecursionError, sqlite3.Error):
+            return 'Backup history is unavailable. Check Backup & restore.'
+        copies = [manual, *self.state['files']]
+        latest = None
+        now = self.clock()
+        for row in copies:
+            if isinstance(row, dict) and isinstance(row.get('created_at'), str):
+                try:
+                    timestamp = datetime.fromisoformat(row['created_at'].replace('Z', '+00:00'))
+                    if timestamp.tzinfo and timestamp <= now and (latest is None or timestamp > latest):
+                        latest = timestamp
+                except (ValueError, OverflowError):
+                    continue
+        if latest is None:
+            return 'No recent manual or scheduled backup. Save a full copy off this Pi.'
+        days = (now - latest).days
+        if days >= 30:
+            return f'The last manual or scheduled backup was {days} days ago. Save a fresh copy off this Pi.'
+        return None
+
     def status(self):
         state = self.state
         copied = {row['id'] for row in state['copies']}
         upcoming = state['next_run']
         return dict(enabled=state['enabled'], day=state['day'], time=state['time'], keep=state['keep'],
+                    pre_update=self.updates.status(),
                     mirror=state['mirror'], encrypted=state['password'] is not None, running=self.running,
                     next_run=_stamp(datetime.fromtimestamp(upcoming, timezone.utc)) if upcoming else None,
                     revision=state['revision'], last_attempt=state['last_attempt'],
@@ -221,6 +361,10 @@ class BackupSchedule:
         return self.status()
 
     async def download(self, data):
+        if isinstance(data, dict) and 'update_id' in data:
+            if self.manager.lock.locked() or getattr(self.manager.runtime, 'maintenance', False):
+                fail('backup_busy', 'Wait for the current backup, restore or update to finish.')
+            return await self.updates.download(self.manager, data)
         self._ready()
         if not isinstance(data, dict) or set(data) != {'id'}:
             fail('backup_file_missing', 'Select a saved backup.', 400)

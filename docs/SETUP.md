@@ -184,7 +184,8 @@ is created. Use **Add devices** to commission lights and controllers. Follow bat
 wake prompts and review uncertain operations rather than repeatedly pairing.
 
 The new-mesh and cloud-import options apply only to an empty installation.
-For an existing HALO Local network, choose **Restore a backup** on the
+If the old bridge is available, [pause it for transfer](BACKUP.md#transfer-to-a-replacement-pi)
+before moving the network. On the replacement, choose **Restore a backup** on the
 first-run page instead. Upload a full `.halobackup`, review its contents, and
 confirm the old bridge is stopped and will stay off. Paired-device and Home
 Assistant identities are retained; no re-pairing is performed. The replacement
@@ -255,6 +256,14 @@ the prompts. The Pi must be running and connected to the mesh. See the
 Home Assistant control needs MQTT, sharing and an automation. Check for an
 existing automation before switching to direct control to avoid duplicate actions.
 
+After a reconnect, the bridge checks the assignments of wired scene keypads
+when idle. If a read fails, the bridge waits at least 30 seconds, then 2, 10
+and 30 minutes between attempts. Further reads are at least an hour apart.
+A returning keypad can recover during the same connection. For a quicker
+check, open the keypad and choose **Read button assignments**. Two matching
+reads confirm the mapping. These checks leave assignments unchanged and never
+wake battery keypads.
+
 For an **Anyplace dimmer**, review the group or Home Assistant assignment.
 Follow the live prompt to press the bottom Wake-Up button, then tap On once
 when asked. A matching command confirms the observed target. After a restart
@@ -282,6 +291,16 @@ saved operation for that controller. Follow the prompts there before starting
 another change. A recovery read checks the assignment without repeating a write.
 
 ## Diagnostics
+
+Start with **Settings → Bridge health**. Check uptime, the current Bluetooth
+relay and connection duration, relay errors and switches since startup, MQTT
+connectivity, fresh readings and unfinished operations. If the page is
+reconnecting, it shows the last readings it received.
+
+**Checks and reminders** appears when a backup needs attention, a wired
+keypad read needs another attempt, or saved scenes need verification.
+Use **Review scenes** to follow automatic checks. If stored settings differ,
+review the scene and check that all its lights have power.
 
 Open **Settings → Open diagnostics**. The bridge keeps the last 12 completed
 Bluetooth connections in memory, including their duration and how they ended.

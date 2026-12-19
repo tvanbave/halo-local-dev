@@ -39,6 +39,10 @@ class SceneLightSilent(asyncio.TimeoutError):
         self.target = target
 
 
+class ScenePresetMismatch(RuntimeError):
+    """Two independent reads failed to confirm the saved preset."""
+
+
 def _newer(sequence, previous):
     return 0 < ((sequence - previous) & 0xffffff) < 0x800000
 
@@ -51,6 +55,7 @@ class SceneEngine:
         self.leases = saved if isinstance(saved, dict) else {}
         self.sent_mutations = OrderedDict()
         self.mutation_epoch = 0
+        self.proof_revision = 0
         self.gap = .15
         self.pair_gap = .35
         self.read_attempts = 3
@@ -138,6 +143,11 @@ class SceneEngine:
             row['experimental'] = any(self.r.core.devices.get(m['target']) is None or
                 self.r.core.devices[m['target']].product_id != 134 for m in row['members'])
             row['activation_ready'] = ready and row['status'] == 'verified'
+            row['verification_reason'] = (
+                'needs_review' if row['status'] != 'verified' else
+                'unchecked_lights' if row['unchecked'] else
+                None if ready else
+                'inventory_or_preset_changed' if row['id'] in self.leases else 'proof_missing')
         return {'scenes': rows, 'operations': pending, 'supported_models': list(COLOR_LIGHTS),
                 'native_validated_models': [134], 'experimental_models': [93, 137, 162],
                 'reserved_references': sorted({e['reference'] for e in self._aside()}),
@@ -233,10 +243,13 @@ class SceneEngine:
         return hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
 
     def _grant(self, row):
-        self.leases[row['id']] = self._stamp(row)
-        self.r.store.set(PROOFS, self.leases)
+        updated = {**self.leases, row['id']: self._stamp(row)}
+        self.r.store.set(PROOFS, updated)
+        self.leases = updated
+        self.proof_revision += 1
 
     def _revoke(self, scene_id=None):
+        self.proof_revision += 1
         if scene_id is None:
             self.leases.clear()
         else:
@@ -314,12 +327,14 @@ class SceneEngine:
         self.r.store.set(TOKENS, values)
         return n % 255 + 1
 
-    async def _read(self, target, ref, generation, identity):
+    async def _read(self, target, ref, generation, identity, *, background_guard=None):
         async def one(selector):
             # A read changes nothing, so a lost reply may be asked again with a
             # fresh token. Setters are never repeated here or anywhere else.
             restarted = None
             for _ in range(max(1, self.read_attempts)):
+                if background_guard:
+                    background_guard()
                 self._fence(generation, identity)
                 token = self._token(target)
                 floor = self.r.store.get(FLOORS, {}).get(str(target), -1)
@@ -341,17 +356,21 @@ class SceneEngine:
                     packet = await self.r.exchange(frame, match, timeout=self.read_timeout, generation=generation)
                 except asyncio.TimeoutError:
                     if below: restarted = below[-1]
+                    elif background_guard: break  # Retry a silent light on a later pass.
                     continue
                 self._fence(generation, identity)
                 floors = self.r.store.get(FLOORS, {}); floors[str(target)] = packet.sequence
                 self.r.store.set(FLOORS, floors)
-                await asyncio.sleep(self.gap)
+                if background_guard:
+                    await self.r._light_read_gap(self.gap)
+                else:
+                    await asyncio.sleep(self.gap)
                 return packet.payload[4:].hex()
             raise SceneLightSilent(target)
         result = []
         for _ in range(2):
             result.append({'colour': await one(ref), 'brightness': await one(ref | 0x20)})
-        if result[0] != result[1]: raise RuntimeError('Scene properties changed between reads')
+        if result[0] != result[1]: raise ScenePresetMismatch('Scene properties changed between reads')
         return result[0]
 
     async def _survey(self, ref, targets, generation, identity, skip=(), assumed=None):

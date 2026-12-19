@@ -412,7 +412,7 @@ window.BridgeSettings = (() => {
       field('updateCheck').onclick = () => updateRequest('check');
       field('updateInstall').onclick = () => {
         reviewedVersion = updateState.latest;
-        message('updatePrompt', 'Install ' + reviewedVersion + '? The bridge will restart briefly. Your pairings and settings are kept.');
+        message('updatePrompt', 'Install ' + reviewedVersion + '? The bridge will verify a full backup on this Pi before a brief restart. Your pairings and settings are kept. The three most recent pre-update backups are kept separately from your schedule.');
         field('updateConfirm').hidden = false;
       };
       field('updateCancel').onclick = cancelUpdate;

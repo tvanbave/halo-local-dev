@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>HALO Local · Transfer to a replacement Pi</title>
+<link rel="stylesheet" href="/setup.css">
+</head><body><main class="backup-panel">
+<h1>Bridge paused for transfer</h1>
+<p>This Pi has stopped Bluetooth and MQTT. It will stay paused after a restart.</p>
+<ol>
+<li>Download the final backup and check that the file is saved outside this Pi.</li>
+<li>Shut down this Pi and leave it off.</li>
+<li>On the replacement Pi, choose <strong>Restore a backup</strong> and review the file. After restoring, check your lights and Home Assistant.</li>
+</ol>
+<p id="status" role="status">Checking transfer…</p>
+<div id="ownerField" hidden><label for="owner">This Pi’s bridge owner password</label>
+<input type="password" id="owner" autocomplete="off" maxlength="4096">
+<p class="hint">Use the bridge owner password from this Pi’s login-info command.</p></div>
+<form id="export" autocomplete="off"><fieldset disabled>
+<label class="check" id="protectChoice" hidden><input id="protect" type="checkbox" checked>Protect the file with a password</label>
+<p id="plainWarning" hidden>Anyone with this file can read your mesh and MQTT credentials. Store it privately.</p>
+<div id="passwordFields">
+<label for="password">Backup password (12 or more characters)</label>
+<input id="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required>
+<label for="confirm">Confirm backup password</label>
+<input id="confirm" type="password" minlength="12" maxlength="256" autocomplete="new-password" required>
+</div>
+<button type="submit">Download final backup</button>
+<p role="status" id="downloadResult"></p>
+</fieldset></form>
+<section><details><summary>Cancel transfer and resume this Pi</summary>
+<p>Only cancel if the replacement has never used this installation. Running both copies can break mesh control.</p>
+<form id="resume"><fieldset disabled>
+<label class="check"><input type="checkbox" id="unused" required>I have never restored this transfer on another Pi.</label>
+<label class="check"><input type="checkbox" id="discarded" required>I discarded every copy of the transfer file.</label>
+<button type="submit" class="secondary">Cancel transfer and resume</button>
+<p role="status" id="resumeResult"></p>
+</fieldset></form>
+</details></section>
+</main><script src="/transfer.js"></script></body></html>

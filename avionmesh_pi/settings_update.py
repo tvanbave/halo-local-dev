@@ -38,6 +38,13 @@ class BridgeUpdates:
         self.task = None
         self.check_lock = asyncio.Lock()
         self.restarting = False
+        self.backup_target = None
+        self.backup_error = None
+
+    def backup_blocked(self):
+        manager = getattr(self.runtime, 'backup_manager', None)
+        return (manager is None or manager.lock.locked() or manager.review is not None
+                or getattr(self.runtime, 'maintenance', False))
 
     async def status(self):
         try:
@@ -50,6 +57,11 @@ class BridgeUpdates:
                 await writer.wait_closed()
         except (OSError, ValueError, asyncio.TimeoutError):
             job = {'phase': 'unavailable'}
+        if self.backup_target and job.get('target') == self.backup_target:
+            if self.backup_error and job.get('phase') == 'failed':
+                job = dict(job, message=self.backup_error)
+            elif self.restarting and job.get('phase') == 'preparing':
+                job = dict(job, message='Saving and verifying a full backup on this Pi before restart.')
         latest = self.latest
         return dict(installed=__version__, latest=latest, job=job,
                     available=bool(latest and release.version_key(latest) > release.version_key(__version__)))
@@ -74,32 +86,50 @@ class BridgeUpdates:
             raise UpdateRequestError('Check for updates again before installing.')
         if self.task and not self.task.done() or self.busy():
             raise UpdateRequestError('Finish the current bridge operation before updating.')
+        if not getattr(self.runtime, 'backup_manager', None):
+            raise UpdateRequestError('This installation cannot save a full backup before updating.')
+        if self.backup_blocked():
+            raise UpdateRequestError('Finish the current backup or discard the restore review before updating. '
+                                     'Reviews expire after 10 minutes.')
+        target = self.latest
         writer = None
         try:
             reader, writer = await open_helper()
-            await write(writer, {'action': 'install', 'current': __version__, 'target': self.latest})
+            await write(writer, {'action': 'install', 'current': __version__, 'target': target})
             job = await response(reader, 6)
             if job.get('phase') != 'preparing':
                 raise UpdateRequestError(job.get('message', 'The Pi refused the update.'))
-            self.task = asyncio.create_task(self._handoff(reader, writer))
+            self.backup_error = None
+            self.backup_target = target
+            self.task = asyncio.create_task(self._handoff(reader, writer, target))
             writer = None  # the task owns this connection through restart
         except (OSError, asyncio.TimeoutError, ValueError) as exc:
             raise UpdateRequestError('Pi updater unavailable. Check its status before trying again.', 503) from exc
         finally:
             if writer:
                 writer.close()
-        return dict(installed=__version__, latest=self.latest, available=True, job=job)
+        return dict(installed=__version__, latest=target, available=True, job=job)
 
-    async def _handoff(self, reader, writer):
+    async def _handoff(self, reader, writer, target):
         try:
             if (await response(reader, 1800)).get('phase') != 'ready':
                 return
             # Nothing can enter a new handler between the idle check and maintenance flag.
             async with self.runtime.foreground_request():
-                if self.busy(own_request=True):
+                if self.busy(own_request=True) or self.backup_blocked():
                     await write(writer, {'action': 'cancel'})
                     return
                 self.restarting = self.runtime.maintenance = True
+                # The image is ready. All new writes and backup changes are now
+                # fenced through the final snapshot, verification and restart.
+                manager = self.runtime.backup_manager
+                try:
+                    await manager.schedule.updates.save(manager, target)
+                except Exception:
+                    self.backup_error = ('Update stopped before restart. Could not verify a full backup. '
+                                         'Check free space and Backup & restore before trying again.')
+                    await write(writer, {'action': 'cancel'})
+                    return
                 await write(writer, {'action': 'restart'})
             # The socket closes when the bounded systemd job exits, also on failure.
             await reader.read()

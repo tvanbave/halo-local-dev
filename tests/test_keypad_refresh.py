@@ -2,6 +2,7 @@
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from avionmesh_pi.keypad import BackgroundReadDeferred, KeypadService
@@ -70,12 +71,16 @@ class WiredKeypadRefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_capability_preview_offline_and_foreground_gates(self):
         await self.settle()
-        for attribute, value in (('preview_only', True), ('mesh_ready', False),
+        for attribute, value in (('preview_only', True), ('maintenance', True), ('mesh_ready', False),
                                   ('_foreground_requests', 1)):
             original = getattr(self.runtime, attribute, None)
             setattr(self.runtime, attribute, value)
             await self.refresh.tick()
             setattr(self.runtime, attribute, original)
+        self.runtime.diagnostics.start(40001)
+        await self.refresh.tick()
+        self.assertEqual(self.refresh.progress['state'], 'waiting_operation')
+        self.now += 31_000
         self.runtime.capabilities['wired_editor'] = False
         await self.refresh.tick()
         self.assertEqual(self.transport.sequence, 1)
@@ -88,28 +93,81 @@ class WiredKeypadRefreshTests(unittest.IsolatedAsyncioTestCase):
         await self.refresh.tick()
         self.assertEqual(self.transport.sequence, 1)
 
-    async def test_failed_reads_back_off_and_stop_after_three_until_new_session(self):
+    async def test_slow_retries_cap_at_one_hour_then_restore_without_a_reconnect(self):
         await self.settle()
-        with patch.object(self.keypad, 'read', new=AsyncMock(side_effect=TimeoutError)) as read:
+        generation = self.runtime.generation
+        waits = (30_000, 120_000, 600_000, 1_800_000, 3_600_000, 3_600_000)
+        with patch.object(self.keypad, 'read', side_effect=TimeoutError) as read:
+            for attempt, delay in enumerate(waits, 1):
+                await self.refresh.tick()
+                self.assertEqual(read.call_count, attempt)
+                self.assertEqual(read.call_args.args, (40001,))
+                self.assertEqual(read.call_args.kwargs['background_deadline'], self.now + 10000)
+                self.assertEqual(self.runtime.status()['keypad_binding_refresh']['retries'],
+                    [dict(target=40001, attempts=attempt, interval_ms=delay)])
+                self.now += delay - 1
+                await self.refresh.tick()
+                self.assertEqual(read.call_count, attempt)
+                self.assertEqual(self.refresh.progress['state'], 'backoff')
+                self.now += 1
+
+        async with self.runtime.foreground_request():
+            await self.refresh.tick()
+            self.assertEqual(self.transport.sequence, 1)
+        await self.refresh.tick()
+        self.assertEqual(self.runtime.generation, generation)
+        self.assertEqual(self.transport.sequence, 11)
+        self.assertEqual(set(self.runtime.core.controllers.bindings), {40001})
+        self.assertFalse(self.refresh.progress['retries'])
+        self.assertFalse(self.store.journals())
+        self.assertFalse(self.transport.writes)
+        self.now += 7_200_000
+        await self.refresh.tick()
+        self.assertEqual(self.transport.sequence, 11)
+
+    async def test_retries_are_independent_and_clear_on_manual_read_or_session_change(self):
+        await self.settle()
+        devices = self.runtime.core.devices
+        devices[40004] = replace(devices[40001], device_id=40004)
+        with patch.object(self.keypad, 'read', side_effect=TimeoutError) as read:
             await self.refresh.tick()
             self.assertEqual(read.call_count, 1)
-            self.now += 29999
             await self.refresh.tick()
-            self.assertEqual(read.call_count, 1)
-            self.now += 1
-            await self.refresh.tick()
-            self.now += 120000
-            await self.refresh.tick()
-            self.now += 1000000
-            await self.refresh.tick()
-            self.assertEqual(read.call_count, 3)
-            self.assertEqual(self.refresh.progress['state'], 'exhausted')
-            self.runtime.session()
-            await self.settle()
-            await self.refresh.tick()
-            self.assertEqual(read.call_count, 4)
-            self.assertTrue(all(call.args == (40001,) for call in read.call_args_list))
-            self.assertEqual(read.call_args.kwargs['background_deadline'], self.now + 10000)
+            self.assertEqual([c.args[0] for c in read.call_args_list], [40001, 40004])
+        await self.keypad.read(40001)
+        await self.refresh.tick()
+        self.assertEqual([r['target'] for r in self.refresh.progress['retries']], [40004])
+        self.runtime.session()
+        await self.settle()
+        self.assertFalse(self.refresh.progress['retries'])
+        await self.refresh.tick()
+        self.assertEqual(self.transport.sequence, 21)
+        self.assertFalse(self.transport.writes)
+
+    async def test_background_count_and_slot_reply_waits_yield_without_failure(self):
+        await self.settle()
+        send = self.transport.send
+        for slot in (0, 1):
+            waiting = asyncio.Event()
+            async def miss_reply(frame):
+                if self.transport.sequence == slot + 1:
+                    waiting.set()
+                else:
+                    await send(frame)
+            with patch.object(self.transport, 'send', side_effect=miss_reply):
+                task = asyncio.create_task(self.refresh.tick())
+                await asyncio.wait_for(waiting.wait(), 1)
+                async with self.runtime.foreground_request(timeout=1):
+                    self.assertFalse(self.runtime.operation.locked())
+                await task
+            self.assertEqual(self.refresh.progress['state'], 'waiting_foreground')
+            self.assertFalse(self.refresh.progress['retries'])
+            self.assertFalse(self.runtime.waiters)
+            self.assertNotIn(40001, self.runtime.core.controllers.bindings)
+            self.now += 1000
+        await self.refresh.tick()
+        self.assertIn(40001, self.runtime.core.controllers.bindings)
+        self.assertFalse(self.transport.writes)
 
     async def test_foreground_waits_for_current_read_then_owns_priority(self):
         await self.settle()

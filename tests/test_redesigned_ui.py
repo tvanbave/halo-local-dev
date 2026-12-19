@@ -22,7 +22,8 @@ class RedesignedAssetTests(unittest.TestCase):
         # In the installed image this proves the wheel carried them; in a checkout it
         # also checks the declarations that make that happen.
         source_checkout = (ROOT / 'pyproject.toml').is_file()
-        for name in ('ui.html', 'ui.css', 'ui.js', 'ops.js'):
+        for name in ('ui.html', 'ui.css', 'ui.js', 'ops.js', 'settings.js', 'backup.js',
+                     'transfer.html', 'transfer.js', 'setup.css'):
             self.assertTrue((WEB / name).is_file(), name)
             if source_checkout:
                 self.assertIn('web/' + name, (ROOT / 'pyproject.toml').read_text())

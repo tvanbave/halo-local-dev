@@ -17,7 +17,13 @@ window.BridgeBackup = (() => {
     field('schedulePassword').value = field('scheduleConfirm').value = '';
     field('scheduleConfirm').setCustomValidity('');
   }
-  function clearSecrets() { clearArchiveInputs(); clearSchedulePassword(); clearOwner(); }
+  function clearSecrets() {
+    clearArchiveInputs(); clearSchedulePassword(); clearOwner();
+    if (field('transferConsent')) {
+      field('transferConsent').checked = false;
+      field('transferStart').disabled = true;
+    }
+  }
   function ownerReady() {
     return !status?.owner_password_required || field('backupOwnerPassword').reportValidity();
   }
@@ -53,6 +59,7 @@ window.BridgeBackup = (() => {
       <p>Keep your paired lights, names, rooms, groups, scenes, controller records and Home Assistant sharing. A full backup also includes your mesh and MQTT credentials, which are needed to control your lights and connect to your broker.</p>
       <p class="hint">Home Assistant automations need a separate Home Assistant backup. Changes made after this backup are not included.</p>
       <p id="backupAvailability" role="status">Checking backup support…</p>
+      <p id="backupReminder" role="status" hidden></p>
       <p class="hint" id="trustedBackupNotice" hidden>Trusted-LAN backups are enabled on this Pi. Anyone with bridge access can download and restore full backups.</p>
       <div class="field" id="backupOwnerField" hidden>
         <label for="backupOwnerPassword">This Pi’s bridge owner password</label>
@@ -61,6 +68,12 @@ window.BridgeBackup = (() => {
       </div>
       ${!options.setup ? `<form id="backupCreateForm" autocomplete="off"><fieldset id="backupCreateFields" disabled>
         <h4>Download a full backup</h4><p class="hint">Save the file somewhere other than this Pi.</p>
+        <p id="updateBackupError" role="alert" hidden></p>
+        <div class="field" id="updateBackupSource" hidden>
+          <label for="backupSource">What to download</label>
+          <select class="inp" id="backupSource"></select>
+          <p class="hint">Settings keeps the last three pre-update backups on this Pi. Choose a saved version to download it with the protection selected below. Older files exclude later changes.</p>
+        </div>
         <label id="backupProtectChoice" hidden><input type="checkbox" id="backupProtect"> Protect with a password</label>
         <p class="hint" id="plainBackupHint" hidden>Anyone with this file can read your lighting and MQTT credentials. Store it somewhere private.</p>
         <div class="field"><label for="backupPassword">New backup password</label><input class="inp" id="backupPassword" type="password" required minlength="12" maxlength="256" autocomplete="new-password" aria-describedby="backupPasswordHint"></div>
@@ -115,7 +128,8 @@ window.BridgeBackup = (() => {
       </fieldset></form>
       <div id="backupReview"></div><p id="backupResult" role="status" aria-live="polite"></p>
       <button class="btn sm" id="backupRefresh" type="button">Refresh backup status</button>
-      <button class="btn" id="backupReload" type="button" hidden>Reload bridge</button>`;
+      <button class="btn" id="backupReload" type="button" hidden>Reload bridge</button>
+      ${!options.setup ? '<div id="transferPanel" hidden></div>' : ''}`;
     return element;
   }
   function controls() {
@@ -160,6 +174,19 @@ window.BridgeBackup = (() => {
     loading = true; controls();
     try {
       status = await request('/api/backup/status');
+      field('backupReminder').hidden = !status.backup_reminder;
+      field('backupReminder').textContent = status.backup_reminder || '';
+      if (field('backupSource')) {
+        const updates = status.schedule?.pre_update;
+        field('updateBackupError').hidden = !updates?.error;
+        field('updateBackupError').textContent = updates?.error || '';
+        field('updateBackupSource').hidden = !updates?.files?.length;
+        field('backupSource').replaceChildren(new Option('Current installation', ''),
+          ...(updates?.files || []).map(row => new Option('Before ' + row.target + ' · ' +
+            new Date(row.created_at).toLocaleString() + ' · ' + row.version, row.id)));
+        if (field('transferPanel')) window.HaloTransfer?.mount(field('transferPanel'), request, status,
+          {setBusy, clearOwner, ownerReady, download, failure, isBlocked:()=>busy || loading || finished || options.isBlocked?.()});
+      }
       field('backupAvailability').textContent = status.enabled === false ? status.reason || 'Full backup and restore is unavailable on this installation.' :
         options.setup ? 'Restore here to use your existing paired lights on this Pi.' :
         status.last_backup?.created_at ? 'Last manual backup created ' + new Date(status.last_backup.created_at).toLocaleString() + '. Keep a copy off this Pi.' : 'No manual backup has been created yet.';
@@ -169,6 +196,18 @@ window.BridgeBackup = (() => {
   function dropPreview() {
     clearTimeout(expiryTimer); expiryTimer = null; preview = null; expires = 0;
     if (field('backupReview')) field('backupReview').replaceChildren();
+  }
+  function discardPreview(explicit = false) {
+    // Only discard this browser's own review. Another tab may have a newer one.
+    const old = preview;
+    const release = !options.setup && old?.can_restore && !attempted && Date.now() < expires;
+    dropPreview();
+    if (!release) return;
+    const failed = () => {
+      if (explicit && !preview && !busy) message('Review closed here. The bridge did not confirm dismissal. Reviews expire after 10 minutes.');
+    };
+    request('/api/backup/discard', {preview_id:old.preview_id,revision:old.revision})
+      .then(result=>{ if (!result.discarded) failed(); }).catch(failed);
   }
   function review(value) {
     if (!value || !['replacement','same_bridge'].includes(value.mode) || typeof value.can_restore !== 'boolean' ||
@@ -189,7 +228,7 @@ window.BridgeBackup = (() => {
       <button class="btn" id="backupDismiss" type="button">Discard review</button></div>`;
     for (const id of ['backupConfirmStopped','backupConfirmReplace','backupConfirmHistory']) if (field(id)) field(id).onchange = controls;
     if (field('backupApply')) field('backupApply').onclick = apply;
-    field('backupDismiss').onclick = () => { clearSecrets(); dropPreview(); attempted = false; message('Backup review discarded. Nothing was restored.'); controls(); };
+    field('backupDismiss').onclick = () => { discardPreview(true); clearSecrets(); attempted = false; message('Backup review discarded. Nothing was restored.'); controls(); };
     if (value.can_restore) expiryTimer = setTimeout(() => { clearOwner(); message('This backup review expired. Choose the file and review it again. Nothing was restored.'); controls(); }, Math.min(2147483647,Math.max(0,expires-Date.now())+20));
     controls();
   }
@@ -241,7 +280,7 @@ window.BridgeBackup = (() => {
     const latest = schedule.files[0];
     field('scheduleSummary').textContent = [
       schedule.running ? 'Backup in progress. Refresh backup status to check again.' :
-        schedule.enabled ? 'Next backup ' + new Date(schedule.next_run).toLocaleString() + '.' : 'Automatic backups are off.',
+        schedule.enabled ? 'Next backup ' + new Date(schedule.next_run).toLocaleString() + '.' : 'Scheduled backups are off.',
       schedule.enabled ? (schedule.mirror ? 'Pi and mounted folder.' : 'On this Pi only.') : '',
       latest ? 'Last saved ' + new Date(latest.created_at).toLocaleString() + '.' : ''
     ].filter(Boolean).join(' ');
@@ -281,6 +320,7 @@ window.BridgeBackup = (() => {
       if (action === 'download') {
         download(result); message('Download started. Keep this file somewhere private.');
       } else {
+        if (result.files?.[0]?.id && result.files[0].id !== schedule.files?.[0]?.id) field('backupReminder').hidden = true;
         status.schedule = result;
         drawSchedule();
         field('scheduleEditor').open = false;
@@ -296,10 +336,21 @@ window.BridgeBackup = (() => {
     confirm.setCustomValidity(confirm.value === password.value ? '' : 'The two passwords must match.');
     if (!ownerReady() || !field('backupCreateForm').reportValidity()) return;
     const plain = status.trusted_lan_backups === true && !field('backupProtect').checked;
-    let data = plain ? {unencrypted:true} : {password:password.value}; clearArchiveInputs(); setBusy(true); message('Creating and checking your backup…');
+    const saved = field('backupSource').value;
+    let data = plain ? {unencrypted:true} : {password:password.value};
+    if (saved) data.update_id = saved;
+    clearArchiveInputs(); setBusy(true); message(saved ? 'Checking the pre-update backup…' : 'Creating and checking your backup…');
     try {
-      const result = await request('/api/backup/create',data); data.password = '';
+      const result = await request(saved ? '/api/backup/download' : '/api/backup/create',data); data.password = '';
       download(result);
+      if (!saved) {
+        field('backupReminder').hidden = true;
+        field('backupAvailability').textContent = 'Manual backup created. Keep a copy off this Pi.';
+      } else {
+        field('backupSource').value = '';
+        message('Pre-update backup download started. Verify the date before restoring this older copy.');
+        return;
+      }
       message(plain ? 'Backup downloaded without a password. Keep the file private.' : 'Encrypted backup created. Keep the downloaded file and its password safe.');
     } catch (error) { message(failure(error,'The backup download was not confirmed. Check your downloads before creating another backup. Nothing is retried automatically.')); }
     finally { data.password = ''; data = null; clearSecrets(); setBusy(false); }
@@ -340,7 +391,11 @@ window.BridgeBackup = (() => {
   function activate(next = {}) {
     options = next;
     const mount = next.mount;
-    if (!mount || next.enabled === false) { clearSecrets(); return; }
+    if (!mount || next.enabled === false) {
+      if (!busy && preview && !options.setup) discardPreview();
+      clearSecrets();
+      return;
+    }
     if (!panel) {
       panel = build();
       if (field('backupCreateForm')) field('backupCreateForm').onsubmit = event => { event.preventDefault(); create(); };
@@ -364,7 +419,7 @@ window.BridgeBackup = (() => {
       }
       field('restoreFile').onchange = async () => {
         const file = field('restoreFile').files?.[0];
-        dropPreview();
+        discardPreview();
         selectedPlainFile = null;
         field('restorePassword').value = '';
         inspectingFile = !!file;
@@ -393,6 +448,63 @@ window.BridgeBackup = (() => {
     if (!loadAttempted) { loadAttempted = true; load(); }
     controls();
   }
-  function discardDraft() { if (!busy) { clearSecrets(); dropPreview(); drawSchedule(); message(''); controls(); } }
+  function discardDraft() {
+    if (!busy) {
+      discardPreview(); clearSecrets(); drawSchedule(); message(''); controls();
+      if (field('backupSource')) field('backupSource').value = '';
+    }
+  }
   return {activate,clearSecrets,discardDraft,controls,isBusy:()=>busy};
 })();
+
+/* Switching to the transfer screen shuts down this page's live data stream. */
+window.HaloTransfer = {
+  mount(panel, request, status, controls) {
+    panel.hidden = !status.transfer_supported;
+    if (panel.hidden) return;
+    panel.innerHTML = `<details class="backup-review"><summary>Transfer to a replacement Pi</summary>
+      <p>Use this only when moving the bridge. For a routine backup use Download a full backup above.</p>
+      <ol class="backup-notices"><li>Prepare a fresh installation on the replacement Pi. Leave it on the setup screen.</li>
+      <li>Pause this bridge, then download the final backup from the transfer screen.</li>
+      <li>Shut down this Pi before restoring the file on the replacement.</li></ol>
+      <label class="backup-check"><input type="checkbox" id="transferConsent"><span>I understand this pauses Bluetooth, MQTT and automation through this Pi, even after a restart.</span></label>
+      <button type="button" class="btn" id="transferStart" disabled>Pause bridge for transfer</button>
+      <p class="hint" role="status"></p></details>`;
+    const consent = panel.querySelector('#transferConsent'), start = panel.querySelector('#transferStart');
+    const result = panel.querySelector('[role=status]');
+    panel.querySelector('details').ontoggle = event => {
+      if (!event.target.open) { consent.checked = false; start.disabled = true; }
+    };
+    consent.onchange = () => { start.disabled = !consent.checked; };
+    start.onclick = async () => {
+      if (controls.isBlocked()) { result.textContent = 'Finish the current operation first.'; return; }
+      if (!consent.checked || !controls.ownerReady()) return;
+      controls.setBusy(true);
+      consent.disabled = start.disabled = true;
+      result.textContent = 'Pausing the bridge. Keep this page open…';
+      try {
+        const accepted = await request('/api/backup/transfer', {revision:status.transfer_revision, confirm_pause:true});
+        if (accepted.accepted !== true || !accepted.transfer_pending) throw new Error();
+      } catch (error) {
+        if (error.status && error.status < 500) {
+          controls.setBusy(false);
+          consent.checked = consent.disabled = false;
+          result.textContent = controls.failure(error,'Transfer could not start. Check Operations and try again.');
+          return;
+        }
+        result.textContent = 'Checking whether this bridge paused…';
+      } finally { controls.clearOwner(); }
+      for (let attempt=0; attempt<25; attempt++) {
+        await new Promise(resolve => setTimeout(resolve,1000));
+        try {
+          if ((await request('/api/transfer/status')).paused) { location.replace('/'); return; }
+        } catch { /* A clean shutdown briefly closes HTTP. No command is repeated. */ }
+      }
+      result.textContent = 'Reload this page to check whether the bridge paused. Keep the replacement on its setup screen.';
+      const reload = document.createElement('button');
+      reload.className='btn'; reload.textContent='Reload bridge';
+      reload.onclick = () => location.replace('/');
+      panel.querySelector('details').append(reload);
+    };
+  }
+};

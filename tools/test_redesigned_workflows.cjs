@@ -66,7 +66,7 @@ function fixture() {
     assert.equal(await p.getByText('The bridge reported a problem',{exact:true}).count(),0);
     assert.equal(await p.getByText('bluetooth_connection_failed',{exact:true}).count(),0);
     await p.getByRole('button',{name:'Settings',exact:true}).first().click();
-    const bluetoothStatus=p.locator('dt').filter({hasText:/^Bluetooth$/}).locator('+ dd');
+    const bluetoothStatus=p.locator('dt').filter({hasText:/^Bluetooth relay$/}).locator('+ dd');
     await bluetoothStatus.getByText('Connecting',{exact:true}).waitFor();
     await p.evaluate(()=>go('home'));
     status.bluetooth_startup_retrying=true;
@@ -776,7 +776,9 @@ function fixture() {
     assert.equal(await p.locator('.attention').getByText('"HA keypad target" has no lights',{exact:true}).count(),0);
     assert.equal(await p.locator('.attention').getByText('"All lights reserved target" has no lights',{exact:true}).count(),0);
     await p.evaluate(()=>go('settings'));
-    assert((await p.locator('body').innerText()).includes('2 lights, 1 controllers, 3 groups'));
+    const health=p.locator('.bridge-health');
+    assert.equal(await health.getByText('1 controller · 3 groups',{exact:true}).count(),1);
+    assert.match(await health.getByText('Fresh light readings',{exact:true}).locator('+ dd').innerText(),/^[012] of 2$/);
     await p.evaluate(()=>openDrawer('device',40003));
     assert(await p.getByText('Protected or unknown assignment · HA keypad target (cannot be changed here)',{exact:true}).isVisible());
     assert.equal(await p.locator('#kpG1 option[value="24575"]').count(),0);

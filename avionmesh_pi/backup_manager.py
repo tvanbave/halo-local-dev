@@ -122,13 +122,17 @@ def read_json(path):
 
 
 def portable_settings(runtime, config):
+    return export_settings(config, runtime.capabilities, runtime.mqtt_settings._value)
+
+
+def export_settings(config, capabilities, broker_document):
     from .service import private_text, regular_text
-    mqtt = copy.deepcopy(runtime.mqtt_settings._value)
+    mqtt = copy.deepcopy(broker_document)
     ca = mqtt['broker'].pop('ca_file', None)
     if ca:
         mqtt['broker']['ca_pem'] = regular_text(ca, limit=65536)
     return dict(node=config['node'], mesh_passphrase=private_text(config['mesh_passphrase_file']),
-                api_token=private_text(config['api_token_file']), capabilities=copy.deepcopy(runtime.capabilities),
+                api_token=private_text(config['api_token_file']), capabilities=copy.deepcopy(capabilities),
                 mqtt=mqtt, browser_login=config.get('browser_login', False))
 
 
@@ -301,6 +305,7 @@ class BackupManager:
     def __init__(self, runtime=None, config=None, restart=None, *, install=None, destination=None, clock=time.monotonic):
         self.runtime, self.config, self.restart = runtime, config, restart
         self.install, self.destination, self.clock = install, destination, clock
+        self.transfer_revision = secrets.token_hex(16)
         # A host-only option. Backup content and API requests cannot enable it.
         fresh_setup = install is not None and runtime is None
         saved_access = (config or {}).get('trusted_lan_backups') is True
@@ -326,12 +331,14 @@ class BackupManager:
                 controllers=sum(d['product_id'] in CONTROLLERS for d in inventory['devices']),
                 groups=sum(not g['protected'] for g in inventory['groups']),
                 scenes=len(self.runtime.store.get('native_scenes_v1', []))),
-            last_backup=self.runtime.store.get('installation_last_backup'), schedule=self.schedule.status())
+            last_backup=self.runtime.store.get('installation_last_backup'), schedule=self.schedule.status(),
+            backup_reminder=self.schedule.reminder(), transfer_supported=callable(self.restart),
+            transfer_revision=self.transfer_revision if callable(self.restart) else None)
 
-    async def capture(self):
+    async def capture(self, *, during_update=False):
         if self.runtime is None:
             return None, None
-        if getattr(self.runtime, 'maintenance', False):
+        if getattr(self.runtime, 'maintenance', False) and not during_update:
             fail('restore_in_progress', 'Restore is already restarting this bridge.')
         settings = self.runtime.mqtt_settings
         async with settings._change:
@@ -344,9 +351,9 @@ class BackupManager:
             finally:
                 self.runtime.operation.release()
 
-    async def full_archive(self, password, plain):
+    async def full_archive(self, password, plain, *, during_update=False):
         """Build and read back a full portable archive under the caller's backup lock."""
-        database, settings = await self.capture()
+        database, settings = await self.capture(during_update=True) if during_update else await self.capture()
         if database is None:
             fail('backup_unavailable', 'There is no installation to back up yet.')
         # Restores keep the destination owner credential. A portable copy
@@ -403,6 +410,16 @@ class BackupManager:
                 warnings=['Changes made after this backup are not included. Later radio history cannot be verified from this file.',
                     'The previous bridge must remain off. Unfinished device operations will remain available for review.',
                     'Home Assistant automations are stored in Home Assistant and are not included in this backup.'])
+
+    async def discard(self, data):
+        if not isinstance(data, dict) or set(data) != {'preview_id', 'revision'}:
+            fail('invalid_request', 'Select a reviewed backup.', 400)
+        async with self.lock:
+            if self.review is not None and (data['preview_id'] != self.review['id']
+                    or data['revision'] != self.review['revision']):
+                fail('preview_expired', 'A different backup is being reviewed.')
+            self.clear()
+        return dict(discarded=True)
 
     async def restore(self, data):
         fields={'preview_id','revision','confirm_old_bridge_stopped','confirm_replace','confirm_backup_history'}

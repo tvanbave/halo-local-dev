@@ -90,14 +90,7 @@ class MqttSettings:
         self._directory = Path(state_directory)
         self._fd = os.open(self._directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            info = os.fstat(self._fd)
-            if info.st_mode & 0o077 or info.st_uid != os.geteuid():
-                _fail('MQTT settings require an owner-private state directory.')
-            stored = self._read()
-            self.source = 'settings' if stored is not None else 'service'
-            self._value = stored or {'format': 1, 'revision': uuid.uuid4().hex,
-                'enabled': initial_config is not None,
-                'broker': _broker(initial_config or {}, initial_config is not None)}
+            self._value, self.source = self.load_document(self._fd, initial_config)
             self._flags()
         except BaseException:
             os.close(self._fd)
@@ -108,12 +101,19 @@ class MqttSettings:
         self.runtime.mqtt_enabled = self._value['enabled']
         self.runtime.commissioning_only = not self._value['enabled']
 
-    def _read(self):
+    @classmethod
+    def load_document(cls, directory_fd, initial_config=None):
+        """Read private broker settings without needing a running broker or Runtime."""
+        info = os.fstat(directory_fd)
+        if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            _fail('MQTT settings require an owner-private state directory.')
         try:
-            fd = os.open(self.filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                         dir_fd=self._fd)
+            fd = os.open(cls.filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=directory_fd)
         except FileNotFoundError:
-            return None
+            return {'format': 1, 'revision': uuid.uuid4().hex,
+                    'enabled': initial_config is not None,
+                    'broker': _broker(initial_config or {}, initial_config is not None)}, 'service'
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_nlink != 1
@@ -124,7 +124,7 @@ class MqttSettings:
             if len(data) > 65536:
                 _fail('Stored MQTT settings are too large.', 'invalid_stored_mqtt_settings')
             try:
-                return _document(json.loads(data))
+                return _document(json.loads(data)), 'settings'
             except (UnicodeError, json.JSONDecodeError):
                 _fail('Stored MQTT settings cannot be read.', 'invalid_stored_mqtt_settings')
         finally:

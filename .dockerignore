@@ -16,6 +16,9 @@
 !avionmesh_pi/web/setup.html
 !avionmesh_pi/web/setup.js
 !avionmesh_pi/web/setup.css
+!avionmesh_pi/web/backup.js
+!avionmesh_pi/web/transfer.html
+!avionmesh_pi/web/transfer.js
 !fixtures/
 !fixtures/session.jsonl
 !fixtures/vectors.json

@@ -120,6 +120,44 @@ def _trusted_lan_host(value):
     return host if int(port) == 80 else value
 
 
+def access_error(request, token, trusted_lan_no_auth, browser_login, allowed_host, read_only):
+    """Keep host, origin and access checks identical on both sides of a transfer."""
+    if trusted_lan_no_auth or browser_login:
+        # Validate every route, including the HTML and read-only endpoints.
+        # Do not trust forwarded host headers or DNS aliases in this mode.
+        if request.headers.getall('Host', []) != [allowed_host]:
+            return web.json_response({'error': 'invalid_host'}, status=403)
+        cross_site = any(value.strip().lower() == 'cross-site'
+                         for value in request.headers.getall('Sec-Fetch-Site', []))
+        user_navigation = (request.method in ('GET','HEAD') and request.path == '/'
+                           and request.headers.getall('Sec-Fetch-Mode', []) == ['navigate']
+                           and request.headers.getall('Sec-Fetch-Dest', []) == ['document']
+                           and request.headers.getall('Sec-Fetch-User', []) == ['?1'])
+        if cross_site and not user_navigation:
+            return web.json_response({'error': 'cross_site_request'}, status=403)
+        origins = request.headers.getall('Origin', [])
+        if origins and origins != [request.scheme + '://' + allowed_host]:
+            return web.json_response({'error': 'invalid_origin'}, status=403)
+    if read_only:
+        if request.host.split(':')[0] not in ('127.0.0.1', 'localhost') or request.headers.get('Sec-Fetch-Site') == 'cross-site':
+            return web.json_response({'error':'preview_localhost_only'}, status=403)
+        if request.method not in ('GET', 'HEAD'):
+            return web.json_response({'error':'read_only_preview'}, status=403)
+    if browser_login:
+        from .browser_auth import authorized, challenge
+        if not authorized(request.headers.get('Authorization', ''), token):
+            return challenge()
+    if request.path != "/" and not trusted_lan_no_auth and not browser_login:
+        provided = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(provided.encode(), ("Bearer " + token).encode()):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if request.method == "POST":
+            origin = request.headers.get("Origin")
+            if origin and origin != str(request.url.origin()):
+                return web.json_response({"error": "invalid_origin"}, status=403)
+    return None
+
+
 def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, allowed_host=None,
                cloud_import=None, browser_login=False):
     if type(browser_login) is not bool or (browser_login and (trusted_lan_no_auth or read_only)):
@@ -178,40 +216,13 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
     @web.middleware
     async def guard(request, handler):
         nonlocal active_writes
-        if trusted_lan_no_auth or browser_login:
-            # Validate every route, including the HTML and read-only endpoints.
-            # Do not trust forwarded host headers or DNS aliases in this mode.
-            if request.headers.getall('Host', []) != [allowed_host]:
-                return web.json_response({'error': 'invalid_host'}, status=403)
-            cross_site = any(value.strip().lower() == 'cross-site'
-                             for value in request.headers.getall('Sec-Fetch-Site', []))
-            user_navigation = (request.method in ('GET','HEAD') and request.path == '/'
-                               and request.headers.getall('Sec-Fetch-Mode', []) == ['navigate']
-                               and request.headers.getall('Sec-Fetch-Dest', []) == ['document']
-                               and request.headers.getall('Sec-Fetch-User', []) == ['?1'])
-            if cross_site and not user_navigation:
-                return web.json_response({'error': 'cross_site_request'}, status=403)
-            origins = request.headers.getall('Origin', [])
-            if origins and origins != [request.scheme + '://' + allowed_host]:
-                return web.json_response({'error': 'invalid_origin'}, status=403)
-        if read_only:
-            if request.host.split(':')[0] not in ('127.0.0.1', 'localhost') or request.headers.get('Sec-Fetch-Site') == 'cross-site':
-                return web.json_response({'error':'preview_localhost_only'}, status=403)
-            if request.method not in ('GET', 'HEAD'):
-                return web.json_response({'error':'read_only_preview'}, status=403)
-        if browser_login:
-            from .browser_auth import authorized, challenge
-            if not authorized(request.headers.get('Authorization', ''), token):
-                return challenge()
-        if request.path != "/" and not trusted_lan_no_auth and not browser_login:
-            provided = request.headers.get("Authorization", "")
-            if not hmac.compare_digest(provided.encode(), ("Bearer " + token).encode()):
-                return web.json_response({"error": "unauthorized"}, status=401)
-            if request.method == "POST":
-                origin = request.headers.get("Origin")
-                if origin and origin != str(request.url.origin()):
-                    return web.json_response({"error": "invalid_origin"}, status=403)
+        refusal = access_error(request, token, trusted_lan_no_auth, browser_login, allowed_host, read_only)
+        if refusal is not None:
+            return refusal
         if request.method == 'POST' and getattr(runtime, 'maintenance', False):
+            if getattr(runtime, 'transfer_pending', False):
+                return web.json_response({'error':'backup_transfer_pending',
+                    'message':'This Pi is pausing for a transfer. Reload shortly.'}, status=409)
             if updates.restarting:
                 return web.json_response({'error': 'update_in_progress', 'message': 'The bridge is restarting for its software update.'}, status=409)
             return web.json_response({'error':'restore_in_progress','message':'The bridge is restarting after restore. Reload shortly.'}, status=409)
@@ -504,6 +515,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
         status = runtime.status()
         schedule = getattr(getattr(runtime, 'backup_manager', None), 'schedule', None)
         status['backup_schedule_problem'] = bool(schedule and schedule.status()['error'])
+        status['backup_reminder'] = schedule.reminder() if schedule else None
         bootstrap = status.get('bootstrap', {})
         direct_first = bootstrap.get('needs_first_claim') and not bootstrap.get('automatic')
         allow_loads = not bootstrap.get('needs_first_claim') and any(
@@ -1311,6 +1323,12 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
             if not header or not authorized(header, private_text(manager.config['api_token_file'])):
                 return backup_owner_refused()
         data = await request.json()
+        if action == 'transfer':
+            from .transfer import pause
+            def busy():
+                return (bridge_busy(own_request=True, own_write=True)
+                        or bool(updates.task and not updates.task.done()))
+            return web.json_response(await pause(manager, data, busy), status=202)
         if action in ('schedule', 'run', 'download'):
             if not isinstance(data, dict):
                 raise ValueError('Invalid schedule request')
@@ -1388,7 +1406,7 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
     app.add_routes([web.get("/", home), web.get("/classic", classic), web.get("/ui.css", web_asset), web.get("/ui.js", web_asset),
         web.get('/settings.js', web_asset), web.get('/ops.js', web_asset), web.get('/backup.js', web_asset),
         web.get('/api/backup/{action:status}', backup_action),
-        web.post('/api/backup/{action:create|preview|restore|schedule|run|download}', backup_action),
+        web.post('/api/backup/{action:create|preview|restore|discard|schedule|run|download|transfer}', backup_action),
         web.get("/api/scenes", scenes_view), web.post("/api/scenes/{action:create|edit|remove|activate|activate-keypad-test|activate-quiet-test|recover|resume|verify|exposure|set-aside|forget}", scenes_action),
         web.get("/api/capabilities", capabilities), web.post("/api/device-rooms", set_device_rooms),
         web.get('/api/settings/relay', relay_settings), web.post('/api/settings/relay', relay_settings),

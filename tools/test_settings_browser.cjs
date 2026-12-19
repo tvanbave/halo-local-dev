@@ -48,6 +48,62 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   catch(error){results.push({name,passed:false,error:error.message});await p.screenshot({path:path.join(evidence,name+'-failure.png'),fullPage:true});}
   finally{await context.close();}
  }
+ for(const mobile of [false,true])await scenario('bridge-health-'+(mobile?'phone':'desktop'),async(p,s)=>{
+  const snapshot=s.snapshot;
+  const sync=async()=>p.evaluate(d=>{S.caps.features.scenes=true;S.caps.types.controllers={126:'Battery',127:'Wired'};applySnapshot(d);},clone(snapshot));
+  const health=p.locator('.bridge-health'), notes=p.locator('.health-notes');
+  snapshot.inventory.devices.push({device_id:40002,product_id:127,name:'Wired <img src=x>'},
+    {device_id:40003,product_id:126,name:'Battery'});
+  snapshot.controllers=[{device_id:40002,product_id:127,assignment_read_back:false},
+    {device_id:40003,product_id:126,assignment_read_back:false}];
+  snapshot.device_states={'40001':{state:{value:'OFF',fresh:true}}};
+  snapshot.scene_workflow={enabled:true,scenes:[{id:'one',name:'Movie',status:'ready',activation_ready:false,members:[]}]};
+  Object.assign(snapshot.status,{relay_identity:40001,relay_health:{uptime_ms:7200000,connected_ms:96000,failures:2,silent_switches:1},
+    mqtt_enabled:true,mqtt_ready:true,mqtt_metrics:{connected_ms:9000},pending_transactions:1,
+    keypad_binding_refresh:{state:'waiting_operation',retries:[{target:40002,attempts:3,interval_ms:600000}]},
+    scene_refresh:{state:'waiting_operation'},backup_reminder:'Save a fresh copy off this Pi.'});
+  await p.locator('#mqttHost').fill('unsaved.example.invalid');
+  await sync();
+  await notes.waitFor();
+  const text=await health.innerText();
+  for(const value of ['Bridge health','2 h 0 min','Theatre 1','1 min 36 s','2 Bluetooth errors','1 silent relay switch','Connected · 9 s','1 of 1'])assert(text.includes(value),value);
+  assert.equal(await health.locator('dt:has-text("Unfinished operations") + dd').innerText(),'1');
+  const warnings=await notes.innerText();
+  for(const value of ['Save a fresh copy','Wired <img src=x>','10 min','1 scene needs a check'])assert(warnings.includes(value),value);
+  assert(!warnings.includes('Battery'));
+  assert.equal(await notes.locator('img').count(),0);
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  const current=snapshot.status;
+  current.pending_transactions=0;
+  current.scene_refresh={scene_id:'one',state:'checking',total:16,checked:4};
+  await sync();
+  await notes.getByText(/Movie .* 4 of 16/).waitFor();
+  current.scene_refresh.checked=5;
+  await sync();
+  await notes.getByText(/Movie .* 5 of 16/).waitFor();
+  assert.equal(await p.locator('#mqttHost').inputValue(),'unsaved.example.invalid');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),'mqttHost');
+  current.scene_refresh={scene_id:'one',state:'needs_review',target:40001,reason:'preset_mismatch'};
+  await sync();
+  await notes.getByText(/Theatre 1 .* A stored preset differs/).waitFor();
+  assert(await p.evaluate(()=>viewScenes().includes('A stored preset differs')));
+  current.scene_refresh={scene_id:'one',state:'backoff',target:40001,reason:'light_silent'};
+  await sync();
+  await notes.getByText(/Theatre 1 did not answer/).waitFor();
+  snapshot.scene_workflow.scenes[0].unchecked=[40001];
+  await sync();
+  assert(await p.evaluate(()=>viewScenes().includes('Partly checked') && !viewScenes().includes('will check again')));
+  snapshot.scene_workflow.scenes[0].unchecked=[];
+  snapshot.scene_workflow.scenes[0].activation_ready=true;
+  snapshot.controllers[0].assignment_read_back=true;
+  current.backup_reminder=null;
+  await sync();
+  await notes.waitFor({state:'detached'});
+  current.mqtt_ready=false;
+  await sync();
+  await notes.getByRole('button',{name:'Check MQTT'}).waitFor();
+  assert(!s.calls.some(c=>c.method==='POST'));
+ },mobile);
  for(const mobile of [false,true])await scenario('diagnostics-'+(mobile?'phone':'desktop'),async(p,s)=>{
   s.handlers['GET /api/settings/relay']=({send})=>send({candidates:[{address:'02:00:00:00:00:01',name:'Theatre 1'}]});
   await p.evaluate(()=>{

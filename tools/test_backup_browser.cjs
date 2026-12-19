@@ -17,7 +17,7 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
   p.on('pageerror',e=>errors.push(name+': '+e.message));p.on('download',d=>s.downloads.push(d));
   await context.route('**/*',async route=>{
    const req=route.request(),u=new URL(req.url());if(u.origin!=='http://synthetic.invalid')return route.abort();
-   const assets={'/':setup?'setup.html':'ui.html','/setup.js':'setup.js','/setup.css':'setup.css','/ui.js':'ui.js','/ui.css':'ui.css','/ops.js':'ops.js','/settings.js':'settings.js','/backup.js':'backup.js'};
+   const assets={'/transfer.js':'transfer.js','/':s.frozen?'transfer.html':setup?'setup.html':'ui.html','/setup.js':'setup.js','/setup.css':'setup.css','/ui.js':'ui.js','/ui.css':'ui.css','/ops.js':'ops.js','/settings.js':'settings.js','/backup.js':'backup.js'};
    if(assets[u.pathname]){const name=assets[u.pathname];return route.fulfill({contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html',body:fs.readFileSync(path.join(root,'avionmesh_pi/web',name),'utf8')});}
    let body;try{body=req.postDataJSON();}catch{}s.calls.push({path:u.pathname,method:req.method(),body,owner:req.headers()['authorization']});
    const send=(data,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(data)});
@@ -29,6 +29,7 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
    if(u.pathname==='/api/backup/status')return send(s.status);
    if(u.pathname==='/api/backup/create')return send({filename:'synthetic-full.halobackup',archive:Buffer.from('synthetic-encrypted-bytes').toString('base64'),summary});
    if(u.pathname==='/api/backup/preview')return send(s.preview);
+   if(u.pathname==='/api/backup/discard')return send({discarded:true});
    if(u.pathname==='/api/backup/restore')return send({accepted:true,restart_required:true});
    return send({error:'unexpected_request'},404);
   });
@@ -94,6 +95,36 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
   assert.equal((await download).suggestedFilename(),'saved.halobackup');
   assert.deepEqual(posts(s).at(-1).body,{id:'copy-one'});
  },{mobile});
+ for(const mobile of [true,false]) await scenario('pre-update-file-'+(mobile?'mobile':'desktop'),async(p,s)=>{
+  s.status.backup_reminder='The last manual or scheduled backup was 31 days ago. Save a fresh copy off this Pi.';
+  s.status.trusted_lan_backups=mobile;
+  s.status.owner_password_required=!mobile;
+  s.status.schedule={enabled:false,day:-1,time:'03:00',keep:7,encrypted:false,mirror:false,files:[],revision:'new',
+    pre_update:{keep:3,files:[{id:'copy',created_at:'2026-12-18T00:00:00Z',version:'0.5.0.dev108',target:'0.5.0.dev109'}]}};
+  s.handlers['POST /api/backup/download']=({send})=>send({filename:'before.halobackup',archive:Buffer.from('demo saved copy').toString('base64')});
+  await p.locator('#backupRefresh').click();
+  await p.locator('#backupReminder').waitFor();
+  assert.equal(await p.locator('#backupReminder').textContent(),s.status.backup_reminder);
+  assert.equal(await p.locator('#backupSource').inputValue(),'');
+  await p.locator('#backupSource').selectOption('copy');
+  await p.evaluate(()=>render());
+  assert.equal(await p.locator('#backupSource').inputValue(),'copy');
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  if(!mobile){
+    await p.locator('#backupOwnerPassword').fill('owner-secret');
+    await p.locator('#backupPassword').fill(password);
+    await p.locator('#backupPasswordConfirm').fill(password);
+  }
+  const download=p.waitForEvent('download');
+  await p.locator('#backupCreate').click();
+  assert.equal((await download).suggestedFilename(),'before.halobackup');
+  assert.deepEqual(posts(s).map(c=>c.body),[mobile?{update_id:'copy',unencrypted:true}:{update_id:'copy',password}]);
+  if(!mobile)assert.equal(posts(s)[0].owner,'Basic '+Buffer.from('halo:owner-secret').toString('base64'));
+  assert.equal(await p.locator('#backupOwnerPassword').inputValue(),'');
+  assert.equal(await p.locator('#backupPassword').inputValue(),'');
+  assert.equal(await p.locator('#backupSource').inputValue(),'');
+  assert(await p.locator('#backupReminder').isVisible());
+ },{mobile});
  await scenario('trusted-lan-optional-backup-password',async(p,s)=>{
   s.status.trusted_lan_backups=true;
   await p.locator('#backupRefresh').click();
@@ -131,6 +162,20 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
   const expected='Basic '+Buffer.from('halo:synthetic-owner').toString('base64');
   assert.deepEqual(posts(s).map(c=>c.owner),[expected,expected]);
   assert.equal(await owner.inputValue(),'');
+ });
+ await scenario('discard-pending-review-before-update',async(p,s)=>{
+  s.status.owner_password_required=true;
+  await p.locator('#backupRefresh').click();
+  await p.locator('#backupOwnerPassword').fill('owner-secret');
+  await preview(p);
+  const reply=p.waitForResponse('**/api/backup/discard');
+  await p.locator('#backupDismiss').click();
+  await reply;
+  assert.deepEqual(posts(s).map(c=>c.path),['/api/backup/preview','/api/backup/discard']);
+  assert.deepEqual(posts(s).at(-1).body,{preview_id:'review-1',revision:'current-1'});
+  assert.equal(posts(s).at(-1).owner,'Basic '+Buffer.from('halo:owner-secret').toString('base64'));
+  assert.equal(await p.locator('#backupOwnerPassword').inputValue(),'');
+  assert.equal(await p.locator('#backupApply').count(),0);
  });
  await scenario('backup-password-validation-and-encrypted-download',async(p,s)=>{
   await p.locator('#backupPassword').fill(password);await p.locator('#backupPasswordConfirm').fill('different-password');await p.getByRole('button',{name:'Download backup'}).click();assert.equal(posts(s).length,0);assert(!(await p.locator('#backupPasswordConfirm').evaluate(e=>e.validity.valid)));
@@ -179,6 +224,55 @@ const snapshot=()=>({status:{mesh_ready:true,mqtt_enabled:false,mqtt_ready:false
  await scenario('backup-disabled-status-and-invalid-file',async(p,s)=>{
   await p.locator('#restoreFile').setInputFiles({name:'empty.halobackup',mimeType:'application/octet-stream',buffer:Buffer.alloc(0)});await p.locator('#restorePassword').fill(password);await p.getByRole('button',{name:'Review backup'}).click();await p.getByText(/empty or too large/).waitFor();assert.equal(posts(s).length,0);
   s.status={...s.status,enabled:false,reason:'Backups are unavailable in this preview.'};await p.getByRole('button',{name:'Refresh backup status'}).click();await p.getByText(s.status.reason,{exact:true}).waitFor();assert(await p.locator('#backupPassword').isDisabled());assert(await p.locator('#restorePassword').isDisabled());
+ });
+ async function startTransfer(p,s,mobile){
+  s.status={...s.status,transfer_supported:true,transfer_revision:'source-A'};
+  await p.locator('#backupRefresh').click();
+  const summary=p.locator('#transferPanel summary'), check=p.locator('#transferConsent'), pause=p.locator('#transferStart');
+  await summary.click();assert(await pause.isDisabled());
+  await check.check();await summary.click();await summary.click();
+  await p.waitForFunction(()=>!document.querySelector('#transferConsent').checked);
+  await check.check();
+  s.handlers['POST /api/backup/transfer']=({send,route})=>{s.frozen=true;return mobile?route.abort('failed'):send({accepted:true,transfer_pending:true},202);};
+  s.handlers['GET /api/transfer/status']=({send})=>send({paused:true,revision:'frozen-A',created_at:summaryDate,trusted_lan_backups:mobile,owner_password_required:!mobile});
+  await pause.click();
+  await p.getByText(/Paused since/).waitFor();
+  assert.equal(posts(s).length,1);
+  assert.deepEqual(posts(s)[0].body,{revision:'source-A',confirm_pause:true});
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+ }
+ const summaryDate='2026-11-17T18:00:00Z';
+ await scenario('transfer-mobile-lost-pause-response-and-explicit-plain-export',async(p,s)=>{
+  await startTransfer(p,s,true);
+  await p.locator('#protect').uncheck();
+  await p.locator('#plainWarning').waitFor();
+  s.handlers['POST /api/transfer/export']=({send})=>send({revision:'frozen-B',filename:'halo-transfer.halobackup',archive:Buffer.from('synthetic-handoff').toString('base64')});
+  await p.locator('#export button').click();
+  await p.getByText(/Download requested/).waitFor();
+  assert.deepEqual(posts(s)[1].body,{revision:'frozen-A',unencrypted:true});
+  await p.locator('details summary').click();
+  await p.locator('#resume button').click();
+  assert.equal(posts(s).length,2);
+  await p.locator('#unused').check();await p.locator('#discarded').check();
+  s.handlers['POST /api/transfer/resume']=({send})=>send({accepted:true});
+  await p.locator('#resume button').click();
+  await p.getByText(/Transfer cancelled/).waitFor();
+  assert.deepEqual(posts(s)[2].body,{revision:'frozen-B',confirm_unused:true,confirm_discarded:true});
+ },{mobile:true});
+ await scenario('transfer-desktop-owner-password-and-stale-tab',async(p,s)=>{
+  await startTransfer(p,s,false);
+  assert(await p.locator('#protect').isHidden());
+  await p.locator('#owner').fill('synthetic-owner');
+  await p.locator('#password').fill(password);await p.locator('#confirm').fill(password+'other');
+  await p.locator('#export button').click();assert.equal(posts(s).length,1);
+  s.handlers['POST /api/transfer/export']=({send})=>send({message:'Reload before continuing.'},409);
+  await p.locator('#confirm').fill(password);
+  await p.locator('#export button').click();await p.getByText(/Reload before continuing/).waitFor();
+  assert.equal(posts(s).length,2);
+  assert.deepEqual(posts(s)[1].body,{revision:'frozen-A',password});
+  assert.equal(posts(s)[1].owner,'Basic '+Buffer.from('halo:synthetic-owner').toString('base64'));
+  for(const id of ['password','confirm','owner'])assert.equal(await p.locator('#'+id).inputValue(),'');
+  assert(await p.locator('#export button').isDisabled());
  });
  await browser.close();fs.writeFileSync(path.join(evidence,'browser.json'),JSON.stringify({engine,results,errors},null,2)+'\n');console.log(JSON.stringify({passed:results.filter(r=>r.passed).length,total:results.length,errors}));if(results.some(r=>!r.passed)||errors.length){console.log(JSON.stringify(results.filter(r=>!r.passed),null,2));process.exitCode=1;}
 })().catch(e=>{console.error(e);process.exitCode=1;});

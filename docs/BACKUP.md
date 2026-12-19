@@ -1,9 +1,9 @@
 # Full bridge backup and restore
 
-Development build **0.5.0.dev69** adds password-protected full backups in
-**Settings → Backup & restore**, and restore on the first-run page of an empty
-replacement Pi. The workflow is implemented and covered by offline tests.
-Physical backup/restore acceptance on the deployed bridges is still pending.
+Use **Settings → Backup & restore** for regular backups and planned moves.
+If the original Pi is available, start with [Transfer to a replacement Pi](#transfer-to-a-replacement-pi).
+If it has failed, use your [newest saved backup](#restore-onto-a-replacement-pi).
+Both paths have passed offline tests. A physical transfer still needs testing.
 
 The intended result is the same paired lighting network on the restored bridge,
 with its Home Assistant identifiers retained. Restore does not reset or re-pair
@@ -64,6 +64,33 @@ backup does not change the lights or their native assignments.
 
 A backup left only on the same SD card cannot help if that card fails. Download
 a copy to another device or enable the encrypted second copy described below.
+
+## Before updating the bridge
+
+Starting with dev108, **Settings → Bridge updates** automatically makes a
+full backup once the new image is ready, immediately before restarting.
+This works with scheduled backups off. The update stops if the bridge cannot
+save and verify the copy. Check storage and permissions before trying again.
+Finish any backup or restore review first. Manual updates from a terminal
+or upgrades from earlier versions still require a manual backup.
+
+The three most recent pre-update copies stay on this Pi. They rotate
+independently of scheduled files. Each local file is encrypted. The Pi stores
+the private passwords beside the archive folder, so protect the entire data
+volume. The folder is `pre-update-backups` and its private catalogue is
+`pre-update-backups.json`. Neither transfers to a replacement Pi.
+
+To download a saved copy, open **Settings → Backup & restore** and choose
+**What to download**. Select **Current installation** for a fresh backup
+or select the date and version before a specific update. Follow the same
+password and download steps as above. Use the downloaded file for a reviewed
+restore. A pre-update copy cannot include later changes. A software rollback
+does not automatically apply any backup.
+
+Bridge health and backup settings show a reminder if the Pi has no record
+of a manual or scheduled backup in the last 30 days. A pre-update copy alone
+does not clear the reminder. The bridge cannot check whether a downloaded
+file still exists. Keep a current copy somewhere off this Pi.
 
 ## Scheduled backups
 
@@ -137,11 +164,40 @@ by a power interruption or a timed-out copy are preserved for manual review.
 Offline tests use a temporary folder to simulate the share. Test your own mount
 before relying on it.
 
+## Transfer to a replacement Pi
+
+For a planned move, use a working source bridge running dev108 or later. Allow
+for a break in bridge control, MQTT and automations that depend on this Pi.
+Native wall controls programmed directly to lighting groups can still operate.
+
+1. Prepare the replacement Pi with the same or a compatible newer build.
+   Leave it on the first-run screen. Keep a separate full backup off the old Pi.
+2. On the old Pi, finish active changes and review pending operations. Open
+   **Settings → Backup & restore → Transfer to a replacement Pi**. Read the
+   warning, tick the confirmation and choose **Pause bridge for transfer** once.
+3. Wait for **Bridge paused for transfer**. Bluetooth and MQTT have stopped.
+   If the page disconnects, reload the old Pi’s home page to check its status.
+   The pause survives a reboot.
+4. Choose **Download final backup** and check that the `.halobackup` file is
+   saved on another device. Password protection is selected by default. Keep the
+   password separately. Trusted-LAN installations can opt out of encryption.
+   The bridge checks the file before sending it. If the download is lost, you
+   can download another copy while paused.
+5. Shut down the old Pi and leave it off. Follow the replacement restore steps
+   below using the final file. After checking the replacement, set up any backup
+   schedule and network folder again.
+
+**Cancelling a move** is only safe if you have never restored the transfer on
+another Pi and have discarded every transfer copy. On the paused page, open
+**Cancel transfer and resume this Pi** and confirm both conditions. The old Pi
+cannot see whether another Pi used a file. Once you restore the transfer, keep
+the old installation stopped, even if the replacement needs troubleshooting.
+
 ## Restore onto a replacement Pi
 
 1. Install HALO Local on the replacement using the [installation guide](INSTALL.md).
    Use the backup’s version or a compatible newer build. Leave first-run setup unconfigured.
-   do not create a new mesh or import a cloud network first.
+   Do not create a new mesh or import a cloud network first.
 2. Stop the original bridge and leave it off. Any other bridge using a copy of its
    saved installation must also remain off. Restore does not remotely stop them.
 3. Open the replacement Pi’s page and choose **Restore a backup**. Enter this Pi’s
@@ -175,9 +231,9 @@ it does not claim to verify all later radio history or that every previous write
 is stopped. This limitation is shown before restore. Use the newest available
 backup and keep the original bridge and all copied instances off.
 
-If the original Pi still works, download a current backup immediately before
-stopping it. There is not yet an automatic final-transfer operation that freezes
-the source and hands ownership to the replacement.
+A final transfer captures the old Pi after it has stopped sending commands.
+Other copies still have to be kept offline. A regular backup taken while a Pi
+is running may predate later commands.
 
 ## Restore on the current Pi
 
@@ -206,11 +262,13 @@ restored bridge.
   afresh rather than displaying old observations as current.
 - Check that the expected lights, rooms, groups, scenes and controllers are listed.
 - Try one light and one group, then check the existing Home Assistant entities.
-- In **Scenes → Edit / details**, use **Verify saved settings** before activating
-  restored scenes. Fresh scene verification does not survive restore.
-- Controller editing may require a new button read; battery controllers may need
-  their wake prompts. Eligible saved HA event mappings remain subject to their
-  existing dependency checks.
+- Restore clears scene verification. Leave the lights powered and check
+  **Settings → Bridge health** while the bridge [reads eligible scenes](SCENES.md#automatic-checks-of-saved-scenes).
+  If a scene still needs review, open **Scenes → Edit / details** and choose
+  **Verify saved settings** once all its lights are available.
+- The bridge retries missing wired keypad assignments while idle. Battery
+  controllers may need their wake prompts. Saved HA event mappings still
+  have to pass the usual checks.
 - Review retained unfinished operations in **Settings → Operations**. Restore
   never automatically repeats a possibly sent programming request.
 

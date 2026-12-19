@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from avionmesh_pi import release_update as host
 from avionmesh_pi import settings_update as web
@@ -187,6 +187,9 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         self.server.setblocking(False)
         self.addCleanup(self.server.close)
         self.runtime = Mock(maintenance=False)
+        self.runtime.backup_manager.lock = asyncio.Lock()
+        self.runtime.backup_manager.review = None
+        self.capture = self.runtime.backup_manager.schedule.updates.save = AsyncMock()
         @asynccontextmanager
         async def foreground():
             yield
@@ -208,6 +211,7 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
             self.busy.side_effect = lambda own_request=False: own_request and not allow
             def apply(prepared, current, target, record):
                 self.assertTrue(self.runtime.maintenance)
+                self.capture.assert_awaited_once_with(self.runtime.backup_manager, NEXT)
                 record('complete','Healthy')
             with patch.object(host.Installation, 'prepare', return_value=()), patch.object(host.Installation, 'apply', side_effect=apply) as installer:
                 helper = asyncio.create_task(self.serve_once())
@@ -216,6 +220,7 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(helper, 3)
                 await self.manager.task
                 self.assertEqual(installer.called, allow)
+                self.assertEqual(self.capture.await_count, int(allow))
                 self.assertFalse(self.runtime.maintenance)
                 helper = asyncio.create_task(self.serve_once())
                 after_restart = await web.BridgeUpdates(self.runtime, self.busy).status()
@@ -249,3 +254,90 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.UpdateRequestError):
             await self.manager.install(self.confirm)
         await server
+
+
+    async def test_pre_update_copy_is_required_and_fenced(self):
+        host.write_state({'phase':'idle'})
+        async def fail_save(manager, version):
+            self.assertTrue(self.runtime.maintenance)
+            raise OSError('synthetic detail')
+        self.capture.side_effect = fail_save
+        with patch.object(host.Installation, 'prepare', return_value=()), patch.object(host.Installation, 'apply') as installer:
+            helper = asyncio.create_task(self.serve_once())
+            await self.manager.install(self.confirm)
+            await asyncio.wait_for(helper, 3)
+            await self.manager.task
+            self.assertFalse(self.runtime.maintenance)
+            self.capture.assert_awaited_once()
+            installer.assert_not_called()
+            helper = asyncio.create_task(self.serve_once())
+            result = await self.manager.status()
+            await helper
+            self.assertEqual(result['job']['phase'], 'failed')
+            self.assertIn('backup', result['job']['message'])
+            self.assertNotIn('synthetic detail', str(result))
+
+    async def test_backup_review_and_locks_block_install_and_final_handoff(self):
+        async with self.runtime.backup_manager.lock:
+            with self.assertRaises(web.UpdateRequestError):
+                await self.manager.install(self.confirm)
+        self.runtime.backup_manager.review = {'active':True}
+        with self.assertRaises(web.UpdateRequestError):
+            await self.manager.install(self.confirm)
+        self.runtime.backup_manager.review = None
+        def prepare(current, target):
+            self.runtime.backup_manager.review = {'active':True}
+            return ()
+        with patch.object(host.Installation, 'prepare', side_effect=prepare), patch.object(host.Installation, 'apply') as installer:
+            helper = asyncio.create_task(self.serve_once())
+            await self.manager.install(self.confirm)
+            await asyncio.wait_for(helper, 3)
+            await self.manager.task
+            self.assertFalse(self.runtime.maintenance)
+            self.capture.assert_not_awaited()
+            installer.assert_not_called()
+
+    async def test_cancelled_backup_never_sends_restart(self):
+        started = asyncio.Event()
+        async def pending(*args):
+            started.set()
+            await asyncio.Future()
+        self.capture.side_effect = pending
+        with patch.object(host.Installation, 'prepare', return_value=()), patch.object(host.Installation, 'apply') as installer:
+            helper = asyncio.create_task(self.serve_once())
+            await self.manager.install(self.confirm)
+            await asyncio.wait_for(started.wait(), 3)
+            self.assertTrue(self.runtime.maintenance)
+            await self.manager.close()
+            await asyncio.wait_for(helper, 3)
+            self.assertFalse(self.runtime.maintenance)
+            installer.assert_not_called()
+            self.assertEqual(host.read_state()['phase'], 'failed')
+
+    async def test_handoff_commits_full_recovery_copy_before_helper_restart(self):
+        from avionmesh_pi.backup_manager import BackupManager
+        from avionmesh_pi.backup_schedule import BackupSchedule
+        from test_backup_manager import SyntheticInstallation
+        fixture = SyntheticInstallation(Path(self.folder.name).resolve() / 'data')
+        self.addAsyncCleanup(fixture.close)
+        backup = fixture.runtime.backup_manager = BackupManager(fixture.runtime, fixture.config)
+        updater = web.BridgeUpdates(fixture.runtime, self.busy)
+        updater.latest = NEXT
+        updater.checked = time.monotonic()
+        def apply(prepared, current, target, record):
+            # The helper receives restart permission only after the copy is
+            # recoverable from disk, independently of the old Python process.
+            copies = BackupSchedule(backup).updates
+            self.assertEqual(len(copies.files), 1)
+            self.assertEqual(copies.files[0]['version'], CURRENT)
+            self.assertEqual(copies.files[0]['target'], NEXT)
+            self.assertTrue(copies.export(copies.files[0], 'synthetic-export-password')['archive'])
+            record('complete', 'Healthy')
+        with patch.object(host.Installation, 'prepare', return_value=()), patch.object(host.Installation, 'apply', side_effect=apply):
+            helper = asyncio.create_task(self.serve_once())
+            await updater.install(self.confirm)
+            await asyncio.wait_for(helper, 15)
+            await updater.task
+            self.assertEqual(host.read_state()['phase'], 'complete')
+            self.assertFalse(fixture.runtime.maintenance)
+            self.assertFalse(fixture.transport.frames)

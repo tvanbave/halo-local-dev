@@ -124,6 +124,8 @@ class Runtime:
         self.command_timings = CommandTimings(self.clock, self.core.prefix)
         from .scene_engine import SceneEngine
         self.scene_engine = SceneEngine(self)
+        from .scene_refresh import SceneRefresh
+        self.scene_refresher = SceneRefresh(self)
         self.keypad_scenes = KeypadScenes(self)
 
     def emit(self, messages):
@@ -352,6 +354,7 @@ class Runtime:
                 "sequence_history": sequence_status(self.store),
                 "startup_broadcast": dict(self.startup_broadcast_progress) if self.startup_broadcast_progress else None,
                 "observation_refresh": dict(self.observation_refresh_progress) if self.observation_refresh_progress else None,
+                "scene_refresh": dict(self.scene_refresher.progress),
                 "keypad_binding_refresh": dict(self.keypad_binding_refresher.progress) if self.keypad_binding_refresher else None,
                 "background_read_active": self._background_read_task is not None,
                 "foreground_waiters": self._foreground_waiters,
@@ -709,8 +712,8 @@ class Runtime:
             await self.send(plaintext,generation=generation,admission=admission)
             try:
                 if (asyncio.current_task() is self._background_read_task
-                        and plaintext[2:4] == b'\x73\x01'):
-                    # Only background Get replies are expendable, and only AFTER
+                        and (plaintext[2:4] == b'\x73\x01' or plaintext[2:5] == b'\x73\x04\x30')):
+                    # Only background Get and keypad Count replies are expendable, and only AFTER
                     # send() completes. Never interrupt a radio send or a setter.
                     result = await self._wait_background_observation(future, timeout)
                 else:
@@ -1504,6 +1507,9 @@ class Runtime:
                                 and self.clock() >= self._group_refresh_due
                                 and self.keypad_binding_refresher is not None):
                             await self.keypad_binding_refresher.tick()
+                        if (generation == self.generation and progress['last_completed_generation'] == generation
+                                and self.clock() < next_pass and not self._group_refresh and not self._feedback_checks):
+                            await self.scene_refresher.tick()
                     except Exception:
                         # A failed convenience read must not bring down the bridge
                         # or hot-loop. Keep the next retry bounded by the cadence.

@@ -240,6 +240,7 @@ class _RestoreRestart(Exception):
 
 async def serve(config):
     from .backup_manager import resolve_config, finish_restore
+    from .transfer import RESTART_FOR_TRANSFER
     current = resolve_config(config)
     while True:
         event = asyncio.Event()
@@ -256,7 +257,10 @@ async def serve(config):
             # _serve_once's protected finally has closed every live owner.
             # A failed install leaves preserved files and stops startup; it is
             # never permission to reactivate old state or replay device writes.
-            current = finish_restore(current, requested.pop())
+            plan = requested.pop()
+            if plan is not RESTART_FOR_TRANSFER:
+                current = finish_restore(current, plan)
+            # Transfer reopens the same fenced database in HTTP-only mode.
 
 
 async def _serve_once(config, restart, restart_event):
@@ -275,7 +279,10 @@ async def _serve_once(config, restart, restart_event):
     runner=transport=runtime=settings=None
     tasks=[]
     try:
-        store.require_tx_ready()  # Fail before any HTTP, broker or Bluetooth startup.
+        from .transfer import paused, serve_paused
+        if paused(store):
+            await serve_paused(store, config)
+        store.require_tx_ready()  # No broker, radio or management service without admission.
         if bootstrap:
             from .bootstrap import DeferredBlueZTransport, BootstrapSelection
             if store.get('tx_admission', {}).get('document', {}).get('mode') != 'fresh_mesh':

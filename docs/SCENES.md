@@ -12,8 +12,27 @@ remain unavailable until their saved operation is resolved.
 
 If a save stops, use **Read-only recovery**. It checks what was stored without
 sending programming commands. If more work is needed, **Continue save** is a
-separate action after verification. When only the first part was attempted, continuation sends the untouched second part. If both parts were attempted, a full-preset retry is offered only after fresh reads show values from the saved operation and you explicitly request it. Nothing retries on
-restart or automatically after a timeout. Incomplete scenes cannot activate.
+separate action after verification. When only the first part was attempted, continuation sends the untouched second part. If both parts were attempted, a full-preset retry is offered only after fresh reads show values from the saved operation and you explicitly request it. The bridge never repeats a programming command automatically. Incomplete scenes cannot activate.
+
+## Automatic checks of saved scenes
+
+A restore, a change to the devices on the mesh or a scene edited outside the
+bridge can invalidate a saved verification. If the scene still belongs to this
+installation and has all its members, the bridge checks it while idle after
+the first light status sweep. Keep the lights powered. The check reads one
+light at a time and yields to normal controls. It never activates the scene
+or programs a light.
+
+The bridge reads brightness and white temperature twice on every light. Both
+readings must match the preset on each member and show an empty scene slot
+on every other light. Only then can a newly verified scene activate again.
+The bridge also updates availability for shared scenes in Home Assistant.
+
+If a light is silent, the bridge can try the check again after one minute
+and then after five minutes. If readings disagree, review the scene under
+**Scenes → Edit / details**. You can use **Verify saved settings** there
+whenever needed. Scenes with unchecked lights or a change set aside still
+need your review. Unfinished operations pause automatic checks.
 
 ## When a light does not answer
 
@@ -78,9 +97,7 @@ This option has offline test coverage. Physical keypad tests are still needed.
 
 Verified activation sends one native scene broadcast, regardless of member count.
 Saved verification survives bridge restarts and ordinary connection changes.
-Activation checks the saved proof without rereading every light. Inventory or
-external scene changes can invalidate that proof; use **Verify saved settings**
-when requested before activating again. Background status waits yield to controls
+Activation checks the saved proof without rereading every light. Background status waits yield to controls
 once any active transmission finishes. Submission does not prove that every lamp
 visibly changed.
 

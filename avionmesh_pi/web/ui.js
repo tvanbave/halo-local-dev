@@ -2528,7 +2528,25 @@ function sceneLights() {
   const caps = sceneWorkflow().capabilities || {}, models = caps.supported_models || [93,134,137,162];
   return lights().filter(d => models.includes(d.product_type)).sort(byName);
 }
+function sceneCheckMessage(scene) {
+  const check = S.status?.scene_refresh;
+  if (!check || scene.unchecked?.length || check.scene_id !== scene.id || !sceneReady(scene) || sceneActivationReady(scene)) return '';
+  const light = dev(check.target)?.name;
+  if (check.state === 'checking') return `Checking saved presets · ${check.checked} of ${check.total} lights checked.`;
+  if (check.state === 'waiting_foreground') return 'Paused while the bridge handles another request.';
+  if (check.state === 'backoff') return check.reason === 'light_silent'
+    ? (light || 'A light') + ' did not answer. The bridge will check again when idle.'
+    : 'The check was interrupted. The bridge will check again when idle.';
+  if (check.state === 'needs_review') {
+    if (check.reason === 'preset_mismatch')
+      return (light ? light + ' · ' : '') + 'A stored preset differs from the saved scene. Review the settings before making changes.';
+    const problem = check.reason === 'light_silent' ? (light || 'A light') + ' did not answer.' : 'Automatic checks could not confirm all presets.';
+    return problem + ' Open Edit / details and choose Verify saved settings when all lights have power.';
+  }
+  return '';
+}
 function sceneLabelStatus(scene) {
+  if (sceneReady(scene) && scene.unchecked?.length) return 'Partly checked';
   if (sceneReady(scene)) return sceneActivationReady(scene) ? 'Verified' : 'Check saved settings';
   return ({needs_review:'Needs review',programming:'Saving',removing:'Removing',uncertain:'Needs review',pending:'Pending'})[scene.status] || 'Needs review';
 }
@@ -2802,9 +2820,9 @@ function viewScenes() {
   return `<div class="view-head"><div><h2>Scenes</h2><div class="sub">Save brightness and white temperature for one light or several lights.</div></div><div class="actions"><button class="btn primary" onclick="openScene()" ${sceneCanWrite() ? '' : 'disabled'}>${I.plus}Create scene</button></div></div>
   <p class="hint">Scenes are stored in the lights themselves. Light types marked Testing in the editor have had less checking on real lights, so activate a new scene once after saving it.${reserved ? ` ${reserved} scene slot${reserved === 1 ? ' is' : 's are'} reserved after a set-aside save or a forgotten scene.` : ''}</p>
   ${sceneProgressHtml()}
-  <div class="scene-grid">${scenes.map(scene => `<article class="card scene-card"><h3>${esc(scene.name)}</h3><p>${scene.members?.length || 0} light${scene.members?.length === 1 ? '' : 's'} · <span class="badge ${sceneActivationReady(scene) ? 'ok' : 'warn'}">${esc(sceneLabelStatus(scene))}</span></p>
+  <div class="scene-grid">${scenes.map(scene => `<article class="card scene-card"><h3>${esc(scene.name)}</h3><p>${scene.members?.length || 0} light${scene.members?.length === 1 ? '' : 's'} · <span class="badge ${sceneActivationReady(scene) && !scene.unchecked?.length ? 'ok' : 'warn'}">${esc(sceneLabelStatus(scene))}</span></p>
     <p class="small muted">${scene.exposed ? 'Shared with Home Assistant' : 'Available on this bridge only'}</p>
-    ${sceneReady(scene) && !sceneActivationReady(scene) ? '<p class="hint">Open Edit / details and choose Verify saved settings before activating. Verification does not turn the lights on.</p>' : ''}
+    ${sceneReady(scene) && !sceneActivationReady(scene) ? `<p class="hint">${esc(sceneCheckMessage(scene) || 'Open Edit / details and choose Verify saved settings before activating. Verification does not turn the lights on.')}</p>` : ''}
     ${scene.set_aside ? '<p class="hint">A change to this scene was set aside. Open Edit / details and choose Verify saved settings to see whether the lights still hold the earlier settings.</p>' : ''}
     ${scene.unchecked?.length ? `<p class="hint">Not checked on ${esc(scene.unchecked.map(sceneLightName).join(', '))}. Verify saved settings once ${scene.unchecked.length === 1 ? 'it has' : 'they have'} power.</p>` : ''}
     <div class="row"><button class="btn primary" onclick="activateScene(${sceneArg(scene.id)})" ${sceneCanWrite() && sceneActivationReady(scene) ? '' : 'disabled'}>Activate</button><button class="btn" onclick="openScene(${sceneArg(scene.id)})">Edit / details</button></div></article>`).join('') || '<p class="empty">No scenes yet. Create a scene and choose the settings for each light.</p>'}</div>
@@ -2919,9 +2937,10 @@ function commandTimingCard() {
       <p class="hint">Report and MQTT times are measured from command receipt. Matching reports are observations, not proof that a particular command caused them.</p></details>`).join('')}</div>` : '<p class="muted">No light commands measured since this bridge started.</p>'}
   </div>`;
 }
-function openMqttSettings() {
+function openMqttSettings() { openSettingsPanel('mqtt'); }
+function openSettingsPanel(panel) {
   go('settings');
-  const section = document.querySelector('[data-settings-panel="mqtt"]');
+  const section = document.querySelector('[data-settings-panel="' + panel + '"]');
   if (section) {
     section.open = true;
     section.querySelector('summary').focus();
@@ -2979,21 +2998,70 @@ function viewDiagnostics() {
       ${commandTimingCard()}
     </div>`;
 }
+function bridgeHealthCard() {
+  const st = S.status || {}, link = st.relay_health || {}, mqtt = st.mqtt_metrics || {};
+  const live = S.sse ? 'Live' : 'Reconnecting · last readings shown';
+  const relay = dev(st.relay_identity)?.name || relayRows().find(row => row.address === link.watching)?.name || link.watching;
+  const radio = st.mesh_ready && relay ? relay : BLE_NAMES[S.ble] || 'Unknown';
+  const broker = !st.mqtt_enabled ? 'Off' : st.mqtt_ready ? 'Connected' : 'Disconnected';
+  const duration = ms => Number.isFinite(ms) ? ' · ' + bridgeDuration(ms) : '';
+  const fresh = lights().filter(d => d.power_fresh && !d.power_last_known).length;
+  const errors = link.failures ?? 0, switches = link.silent_switches ?? 0;
+  const controls = controllers().length, groups = lightingGroups().length;
+  return `<section class="card bridge-health" aria-labelledby="bridgeHealthTitle">
+    <div class="row"><h3 id="bridgeHealthTitle">Bridge health</h3>
+      <button class="btn sm" onclick="go('diagnostics')">Open diagnostics</button></div>
+    <p><span class="dot ${S.sse ? '' : 'warn'}"></span>${live} · v${esc(S.caps.version || '?')}</p>
+    <dl class="kv">
+      <dt>Bridge uptime</dt><dd>${bridgeDuration(link.uptime_ms)}</dd>
+      <dt>Bluetooth relay</dt><dd><span class="dot ${st.mesh_ready ? '' : S.ble === 5 ? 'bad' : 'warn'}"></span>${esc(radio)}${st.mesh_ready ? duration(link.connected_ms) : ''}</dd>
+      <dt>Since startup</dt><dd>${esc(errors)} Bluetooth error${errors === 1 ? '' : 's'} · ${esc(switches)} silent relay switch${switches === 1 ? '' : 'es'}</dd>
+      <dt>MQTT broker</dt><dd><span class="dot ${!st.mqtt_enabled ? 'warn' : st.mqtt_ready ? '' : 'bad'}"></span>${broker}${st.mqtt_enabled && st.mqtt_ready ? duration(mqtt.connected_ms) : ''}</dd>
+      <dt>Fresh light readings</dt><dd>${fresh} of ${lights().length}</dd>
+      <dt>Inventory</dt><dd>${controls} controller${controls === 1 ? '' : 's'} · ${groups} group${groups === 1 ? '' : 's'}</dd>
+      <dt>Unfinished operations</dt><dd>${esc(st.pending_transactions ?? '–')}</dd>
+      <dt>Publication cleanup</dt><dd>${esc(st.publication_pending ?? 0)}</dd>
+      <dt>Messages received</dt><dd>${S.rx.toLocaleString()}</dd>
+    </dl></section>`;
+}
+function bridgeHealthNotes() {
+  const st = S.status || {}, refresh = st.keypad_binding_refresh, checks = [];
+  const note = (text, action = '', label = '') => checks.push(`<li><span>${esc(text)}</span>
+    ${action ? `<button class="btn sm" onclick="${action}">${esc(label)}</button>` : ''}</li>`);
+  if (st.last_error && st.last_error !== 'bluetooth_connection_failed') note('Last bridge error · ' + st.last_error);
+  if (st.mqtt_enabled && !st.mqtt_ready) note('Home Assistant events need an MQTT connection.', feat('mqtt_settings') ? 'openMqttSettings()' : '', 'Check MQTT');
+  if (st.backup_schedule_problem || st.backup_reminder) {
+    const message = st.backup_schedule_problem ? 'Check which scheduled backup copies were saved.' : st.backup_reminder;
+    note(message, feat('backup') ? "openSettingsPanel('backup')" : '', 'Review backups');
+  }
+  const missing = S.controllerViews.filter(c => c.product_id === 127 && !c.assignment_read_back);
+  const retries = refresh?.state === 'disabled' ? [] : refresh?.retries || [];
+  for (const c of missing) {
+    const delay = retries.find(r => r.target === c.device_id);
+    if (!delay || !dev(c.device_id) || c.recovery) continue;
+    const interval = delay.interval_ms >= 60000 ? delay.interval_ms / 60000 + ' min' : delay.interval_ms / 1000 + ' s';
+    const detail = refresh.state === 'reading' && refresh.target === c.device_id ? 'Reading again now.'
+      : `The bridge retries when idle. Retry interval · ${interval}.`;
+    note(`${dev(c.device_id).name} · Button assignments unconfirmed. ${detail}`,
+      `openDrawer('device',${Number(c.device_id)})`, 'View keypad');
+  }
+  const unchecked = feat('scenes') && S.sceneWorkflow?.enabled
+    ? sceneItems().filter(s => !sceneActivationReady(s) || s.unchecked?.length) : [];
+  if (unchecked.length) {
+    const active = unchecked.find(s => s.id === st.scene_refresh?.scene_id);
+    const state = active && sceneCheckMessage(active);
+    const label = unchecked.length === 1 ? '1 scene needs a check.' : unchecked.length + ' scenes need a check.';
+    note(label + (state ? ' ' + active.name + ' · ' + state : ''), "go('scenes')", 'Review scenes');
+  }
+  return checks.length ? `<section class="card health-notes"><h3>Checks and reminders</h3><ul>${checks.join('')}</ul></section>` : '';
+}
 function viewSettings() {
-  const h = S.health || {}, f = S.caps.features || {};
+  const f = S.caps.features || {};
   return `<div class="view-head"><div><h2>Settings</h2></div></div>
   <div class="cards">
-   <div class="card"><h3>Status</h3><dl class="kv" style="margin-top:8px">
-     <dt>Bridge</dt><dd><span class="dot ${S.sse ? '' : 'bad'}"></span>${S.sse ? 'Connected' : 'Reconnecting'} · Raspberry Pi · v${esc(S.caps.version || '?')}</dd>
-     <dt>Bluetooth</dt><dd><span class="dot ${S.ble === 4 ? '' : S.ble === 5 ? 'bad' : 'warn'}"></span>${BLE_NAMES[S.ble] || '?'}</dd>
-     <dt>MQTT broker</dt><dd><span class="dot ${h.mqtt_connected ? '' : h.mqtt_enabled ? 'bad' : 'warn'}"></span>${h.mqtt_enabled ? (h.mqtt_connected ? 'MQTT connected' : 'MQTT not connected') : 'MQTT not configured'}</dd>
-     <dt>Inventory</dt><dd>${lights().length} lights, ${controllers().length} controllers, ${lightingGroups().length} groups</dd>
-     <dt>Unfinished operations</dt><dd class="mono">${(S.status || {}).pending_transactions ?? '–'}</dd>
-     <dt>Publication cleanup</dt><dd class="mono">${(S.status || {}).publication_pending ?? 0}</dd>
-     <dt>Messages received</dt><dd class="mono">${S.rx.toLocaleString()}</dd></dl></div>
+   ${bridgeHealthCard()}
    ${opsSettingsCards()}
-   <div class="card"><h3>Diagnostics</h3><p>Check uptime, relay history, communication errors and light response times.</p>
-     <button class="btn" onclick="go('diagnostics')">Open diagnostics</button></div>
+   ${bridgeHealthNotes()}
    ${typeof BridgeSettings !== 'undefined' ? BridgeSettings.html() : ''}
    ${f.all_lights ? `<div class="card"><h3>All lights</h3><p>Sends one command to every light on the mesh.</p><div class="row"><button class="btn" onclick="allLights(true)">Turn everything on…</button><button class="btn" onclick="allLights(false)">Turn everything off…</button></div></div>` : ''}
    ${commandTimingCard()}
@@ -3215,7 +3283,10 @@ function applySnapshot(d) {
   const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending, st.backup_schedule_problem, st.sequence_history?.admission_mode,
     S.view === 'diagnostics' ? [Math.floor((st.relay_health?.uptime_ms || 0)/8000), st.relay_health?.connections,
       st.relay_health?.failures, st.mqtt_metrics?.counters, st.transport_dropped, st.command_timings?.recent?.map(t => [t.id,t.status,t.members_matched,t.first_report_ms,t.all_reports_ms])] : null,
-    S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
+    S.view === 'scenes' || S.view === 'settings' ? st.scene_refresh : null,
+    S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity,
+      Math.floor((st.relay_health?.uptime_ms || 0) / 15000), st.relay_health?.watching, st.relay_health?.failures,
+      st.relay_health?.silent_switches, st.keypad_binding_refresh, st.backup_reminder] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
   if (sig !== lastSig) { lastSig = sig; renderSoon(); }
 }
 let lastSig = '', lastCapabilityInstance = null, waitingSnapshot = null;

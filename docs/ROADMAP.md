@@ -32,15 +32,14 @@
   the real-account Pi path still needs acceptance.
 - Keep passive scene research separate from cloud import, which enables active
   local control. Broader scene-model and capacity qualification remains open.
-- Complete physical acceptance of dev69 full-backup restore: replacement Pi without
-  re-pairing, existing Home Assistant entity identity, native group control,
-  controller events, scene readback and restart. The encrypted UI backup,
-  reviewed replacement/current-Pi restore and failure guards are offline-tested.
-  See [Backup & restore](BACKUP.md).
+- Test [the dev108 transfer workflow](BACKUP.md#transfer-to-a-replacement-pi)
+  on two physical Pis. Verify the source stays paused after reboot. On the
+  replacement check paired lights, existing Home Assistant entities, group
+  control, controller events and scene readback before and after restart.
+  The transfer and restore workflows have passed offline tests.
 - Test scheduled copies with an actual mounted share, including disconnects
-  and rotation. The offline restore rehearsal starts with an encrypted scheduled
-  backup. A final-transfer migration action remains open. Older backups cannot
-  establish what radio traffic took place after they were saved.
+  and rotation. Test pre-update backups on physical storage with a Settings
+  update initiated from dev108 or later. Keep an off-Pi copy before updating.
 - Continue physical iPhone Safari checks, including OS pickers and the keyboard.
 
 The source contains additional capability-gated work. Capability flags describe
