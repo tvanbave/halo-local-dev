@@ -374,7 +374,7 @@ class HeldCommandTests(HoldCase):
         self.assertEqual(self.transport.frames, [])
         self.clock.advance(8_000)
         self.restore_link()
-        intent = self.mqtt.commands[LAMP]
+        intent = self.mqtt.commands[0]
         self.assertEqual((intent.received, intent.generation), (self.clock(), self.runtime.generation))
         self.assertEqual(intent.values, {'state': 'OFF'})
         await self.run_commands()
@@ -382,17 +382,17 @@ class HeldCommandTests(HoldCase):
         setters = [p for p in map(lambda f: decrypt_mcp(f, KEY), self.transport.frames) if p.payload[0] == 0]
         self.assertEqual(len(setters), 1, 'one setter; any other frame is a read-back')
         self.assertEqual((setters[0].payload[1], setters[0].payload[5]), (10, 0))  # brightness 0 = off
-        self.assertEqual(self.mqtt.held, {})
+        self.assertFalse(self.mqtt.held)
 
     async def test_newest_command_wins_while_held(self):
         self.drop_link()
         self.send(LAMP, b'{"state":"ON","brightness":200}')
         self.send(LAMP, b'{"color_temp":3000}')
         self.send(LAMP, b'{"brightness":90}')
-        self.assertEqual(self.mqtt.held[LAMP].values, {'color_temp': 3000, 'brightness': 90})
+        self.assertEqual(self.mqtt.held[0].values, {'color_temp': 3000, 'brightness': 90})
         self.send(LAMP, b'{"state":"OFF"}')
-        self.assertEqual(self.mqtt.held[LAMP].values, {'state': 'OFF'})
-        self.assertEqual(self.mqtt.held[LAMP].field_times, {'state': self.clock()})
+        self.assertEqual(self.mqtt.held[0].values, {'state': 'OFF'})
+        self.assertEqual(self.mqtt.held[0].field_times, {'state': self.clock()})
 
     async def test_fresh_colour_cannot_revive_expired_on_or_level(self):
         self.drop_link()
@@ -401,7 +401,7 @@ class HeldCommandTests(HoldCase):
         self.send(LAMP, b'{"color_temp":3000}')
         self.clock.advance(1_000)
         self.restore_link()
-        self.assertEqual(self.mqtt.commands[LAMP].values, {'color_temp': 3000})
+        self.assertEqual(self.mqtt.commands[0].values, {'color_temp': 3000})
         self.assertEqual(self.mqtt.counts['held_fields_expired'], 2)
         self.assertEqual(self.mqtt.counts['held_command_expired'], 0)
         await self.run_commands()
@@ -415,14 +415,14 @@ class HeldCommandTests(HoldCase):
         self.drop_link()
         self.clock.advance(HELD_COMMAND_MS - 1_000)
         self.restore_link()
-        self.assertEqual(self.mqtt.commands[LAMP].values, {'brightness': 90})
+        self.assertEqual(self.mqtt.commands[0].values, {'brightness': 90})
         self.assertEqual(self.mqtt.counts['held_fields_expired'], 1)
 
     async def test_expired_live_queue_cannot_enter_a_hold(self):
         self.send(LAMP, b'{"state":"ON"}')
         self.clock.advance(COMMAND_LIFETIME_MS + 1)
         self.drop_link()
-        self.assertEqual(self.mqtt.held, {})
+        self.assertFalse(self.mqtt.held)
         self.assertEqual(self.mqtt.counts['expired_command'], 1)
 
     async def test_second_disconnect_preserves_the_first_receipt_time(self):
@@ -434,7 +434,7 @@ class HeldCommandTests(HoldCase):
         self.drop_link()
         self.clock.advance(11_000)
         self.restore_link()
-        self.assertEqual(self.mqtt.commands[LAMP].values, {'color_temp': 4000})
+        self.assertEqual(self.mqtt.commands[0].values, {'color_temp': 4000})
 
     async def test_held_expiry_checked_again_before_first_setter(self):
         self.drop_link()
@@ -442,30 +442,31 @@ class HeldCommandTests(HoldCase):
         self.clock.advance(HELD_COMMAND_MS - 1)
         self.send(LAMP, b'{"color_temp":3000}')
         self.restore_link()
-        self.assertEqual(self.mqtt.commands[LAMP].values, {'state': 'ON', 'color_temp': 3000})
+        self.assertEqual(self.mqtt.commands[0].values, {'state': 'ON', 'color_temp': 3000})
         self.clock.advance(2)
         await self.run_commands()
         packets = [decrypt_mcp(frame, KEY) for frame in self.transport.frames]
         self.assertEqual([p.payload[1] for p in packets if p.payload[0] == 0], [29])
 
-    async def test_latest_off_wins_and_held_targets_keep_last_update_order(self):
+    async def test_held_targets_keep_arrival_order_and_expire_individually(self):
         self.drop_link()
         self.send(LAMP, b'{"state":"ON","brightness":100,"color_temp":3000}')
         self.send(291, b'{"state":"ON"}')
         self.clock.advance(2_000)
         self.send(LAMP, b'{"state":"OFF"}')
-        self.assertEqual(list(self.mqtt.held), [291, LAMP])
+        self.assertEqual([c.target for c in self.mqtt.held], [LAMP, 291, LAMP])
         self.clock.advance(HELD_COMMAND_MS - 1_000)
         self.restore_link()
-        self.assertEqual(list(self.mqtt.commands), [LAMP])
-        self.assertEqual(self.mqtt.commands[LAMP].values, {'state': 'OFF'})
+        self.assertEqual([c.target for c in self.mqtt.commands], [LAMP])
+        self.assertEqual(self.mqtt.counts['held_command_expired'], 2)
+        self.assertEqual(self.mqtt.commands[0].values, {'state': 'OFF'})
 
     async def test_old_held_commands_are_not_sent(self):
         self.drop_link()
         self.send(LAMP, b'{"state":"ON"}')
         self.clock.advance(HELD_COMMAND_MS + 1)
         self.restore_link()
-        self.assertEqual(self.mqtt.commands, {})
+        self.assertFalse(self.mqtt.commands)
         self.assertEqual(self.mqtt.counts['held_command_expired'], 1)
         await self.run_commands()
         self.assertEqual(self.transport.frames, [])
@@ -478,13 +479,13 @@ class HeldCommandTests(HoldCase):
         self.runtime._end_availability_hold()
         self.send(LAMP, b'{"state":"ON"}')
         self.assertEqual(self.mqtt.counts['offline_command'], 2)
-        self.assertEqual(self.mqtt.held, {})
+        self.assertFalse(self.mqtt.held)
 
     async def test_broker_loss_drops_held_commands(self):
         self.drop_link()
         self.send(LAMP, b'{"state":"ON"}')
         self.mqtt._connection(False)
-        self.assertEqual(self.mqtt.held, {})
+        self.assertFalse(self.mqtt.held)
         self.assertEqual(self.mqtt.counts['broker_commands_dropped'], 1)
 
     async def test_metrics_show_held_commands(self):

@@ -1,11 +1,11 @@
 """Read-only controller presentation. Action availability is not hardware qualification.
 
-Consumes current-session bindings only. Endpoint/service admission remains authoritative.
-No transport, storage writes, recovery dispatch, or automatic write retries occur here.
+Only current-session bindings enable editing. Endpoint/service admission remains authoritative.
+Battery status can revoke invalid cache evidence. No transport or recovery dispatch occurs here.
 """
 from .keypad import snapshot
-from .keypad_scenes import routes
-from .keypad_ownership import owned_assignments, owned_targets, stored_tables
+from .keypad_scenes import ROUTES
+from .keypad_ownership import ControllerHistory, owned_assignments
 from .dimmer_control import (dimmer_control_status, dimmer_identity, imported_dimmer_source, is_light_destination,
                              confirmed_dimmer_assignment)
 from .bridge import LIGHTS
@@ -170,20 +170,21 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                         mqtt_enabled=False, mqtt_ready=False, retired_claims=(), retired_addresses=(),
                         groups=(), last_event=None, owned_ha=None, target_sources=None, known_targets=(),
                         dimmer_token=0, bindings=None, cached_mapping=None, cloud_source=None,
-                        lights=None, scene_routes=None, scene_results=None):
+                        lights=None, scene_routes=None, scene_results=None, global_pending=None):
     """Return safe UI data for one inventory device, or None for a non-controller.
 
     ``table`` must come from the live router, not persisted bindings. Native observation
     is the runtime's (event, monotonic milliseconds) tuple. No receipt proves physical
     model qualification. Action ``enabled`` only means this presentation preflight passes.
     ``lights`` holds current unretired light addresses (direct Accessory destinations).
+    Pass ``global_pending`` when supplying only this keypad's journal entries.
     """
     lights = frozenset(lights or ())
     model, target = device['product_id'], device['device_id']
     if model not in MODELS:
         return None
     caps = capabilities or {}
-    pending = [j for j in journals if j['status'] in PENDING]
+    pending = global_pending if global_pending is not None else [j for j in journals if j['status'] in PENDING]
     own_pending = [j for j in pending if j['target'] == target]
     current = _table(table) if model in (126, 127) else None
     blocked = ('read_only_preview' if preview else 'mesh_offline' if not mesh_ready else
@@ -413,38 +414,50 @@ def controller_workflow(device, *, capabilities=None, mesh_ready=False, busy=Fal
                          'not_exposed' if not device.get('exposed', False) else 'publishing_enabled'}
 
 
-def controller_workflows(runtime, *, read_only=False):
-    """Adapter for /api/snapshot; reads metadata only and never triggers an operation."""
-    journals = runtime.store.journals()
+def controller_workflows(runtime, *, read_only=False, journals=None, inventory=None):
+    """Build the controller cards from one snapshot, without retaining it on the runtime."""
+    store = runtime.store
+    if inventory is None:
+        inventory = store.inventory()
+    devices = [d for d in inventory['devices'] if d['product_id'] in MODELS]
+    if not devices:
+        return []
+    if journals is None:
+        journals = store.journals()
+    history = ControllerHistory(store, inventory, journals)
+    pending = [j for j in journals if j['status'] in PENDING]
+    known_targets = store.get('known_targets', [])
+    dimmer_token = store.get('dimmer_token', 0)
+    scene_routes = store.get(ROUTES, {})
+    preview = read_only or getattr(runtime, 'preview_only', False)
     router = runtime.core.controllers
     result = []
-    inventory = runtime.store.inventory()
-    retired = set(runtime.store.get('retired_addresses', []))
-    lights = {d['device_id'] for d in inventory['devices']
-              if d['product_id'] in LIGHTS and d['device_id'] not in retired}
-    for device in inventory['devices']:
+    retired = set(history.retired_addresses)
+    lights = frozenset(d['device_id'] for d in inventory['devices']
+                       if d['product_id'] in LIGHTS and d['device_id'] not in retired)
+    for device in devices:
+        target, model = device['device_id'], device['product_id']
+        keypad = model in (126, 127)
+        receipts = history.by_target.get(target, ())
+        # Dimmers also check other devices' claims and private reservations.
+        # A keypad needs only its own receipts plus the global pending gate.
         view = controller_workflow(device, capabilities=runtime.capabilities, lights=lights,
-            cloud_source=imported_dimmer_source(runtime.store, device['device_id'], device['product_id'], journals),
-            mesh_ready=runtime.mesh_ready, busy=runtime.controller_actions_busy,
-            preview=read_only or getattr(runtime, 'preview_only', False),
-            table=router.bindings.get(device['device_id']), journals=journals,
-            local_mode=device['device_id'] in router.local_modes,
-            local_baseline=device['device_id'] in router.baselines,
-            native_observation=runtime.native_observations.get(device['device_id']), now=runtime.clock(),
+            cloud_source=imported_dimmer_source(store, target, model, receipts) if model == 91 else None,
+            mesh_ready=runtime.mesh_ready, busy=runtime.controller_actions_busy, preview=preview,
+            table=router.bindings.get(target), journals=receipts if keypad else journals, global_pending=pending,
+            local_mode=target in router.local_modes, local_baseline=target in router.baselines,
+            native_observation=runtime.native_observations.get(target), now=runtime.clock(),
             mqtt_enabled=runtime.mqtt_enabled, mqtt_ready=runtime.mqtt_ready,
-            retired_claims=runtime.store.get('retired_claims', []),
-            retired_addresses=runtime.store.get('retired_addresses', []), groups=inventory.get('groups', []),
-            target_sources=runtime.store.get('target_sources', {}),
-            known_targets=runtime.store.get('known_targets', []),
-            dimmer_token=runtime.store.get('dimmer_token', 0), bindings=stored_tables(runtime.store) if device['product_id'] in (81, 91) else None,
-            owned_ha=owned_targets(runtime.store, device['device_id']),
-            scene_routes=routes(runtime.store, device['device_id']) if device['product_id'] in (126, 127) else None,
+            retired_claims=history.retired_claims, retired_addresses=history.retired_addresses,
+            groups=inventory.get('groups', []), target_sources=history.sources, known_targets=known_targets,
+            dimmer_token=dimmer_token, bindings=None if keypad else history.bindings,
+            owned_ha=history.owned(target) if keypad and target in router.bindings else {},
+            scene_routes=scene_routes.get(str(target), {}) if keypad else None,
             scene_results=getattr(getattr(runtime, 'keypad_scenes', None), 'last', None),
-            last_event=getattr(runtime, 'controller_events', {}).get(device['device_id']),
-            cached_mapping=router.battery_cache.status(device['device_id'])
-                if not read_only and not getattr(runtime, 'preview_only', False)
-                and device['product_id'] == 126 and getattr(router, 'battery_cache', None) is not None
-                and device['device_id'] not in router.bindings else None)
+            last_event=getattr(runtime, 'controller_events', {}).get(target),
+            cached_mapping=router.battery_cache.status(target, history=history)
+                if not preview and model == 126 and getattr(router, 'battery_cache', None) is not None
+                and target not in router.bindings else None)
         if view is not None:
             result.append(view)
     return result

@@ -59,7 +59,12 @@ class SessionIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.mesh_ready=False;self.runtime.session()
         self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
         self.assertEqual(len(self.mqtt.commands),0)
-        self.assertEqual(self.mqtt.counts['held_command'],1)  # dev99: held during the reconnect
+        # The held queue is full. A non-adjacent edit cannot replace its
+        # earlier occurrence, while the last target still accepts updates.
+        self.assertEqual(self.mqtt.counts['command_overflow'],73)
+        self.assertEqual(self.mqtt.counts['held_command'],0)
+        self.mqtt.ingest(self.runtime.core.prefix+'/light/40127/set',b'{"state":"OFF"}',False)
+        self.assertEqual(self.mqtt.counts['held_command'],1)
         self.runtime._end_availability_hold()
         self.mqtt.ingest(self.runtime.core.prefix+'/light/40002/set',b'{"state":"ON"}',False)
         self.assertEqual(len(self.mqtt.commands),0)

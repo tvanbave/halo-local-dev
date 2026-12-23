@@ -35,8 +35,9 @@ def _signature(journal):
         ('reference', 'action', 'targets', 'inventory', 'baseline', 'final', 'prior')}, sort_keys=True)
 
 
-def _groups(engine):
-    journals = engine.r.store.journals(kind='scene')
+def _groups(engine, *, journals=None):
+    if journals is None:
+        journals = engine.r.store.journals(kind='scene')
     candidates = [j for j in journals if _ambiguous(j)]
     if not candidates:
         return []
@@ -62,10 +63,10 @@ def _groups(engine):
     return list(groups.values())
 
 
-def unresolved(engine):
+def unresolved(engine, *, journals=None):
     """One virtual quarantine per old reference; does not persist anything."""
     result = []
-    for group in _groups(engine):
+    for group in _groups(engine, journals=journals):
         row = copy.deepcopy(group[-1])
         d = row['detail']
         row['status'] = 'uncertain'

@@ -142,6 +142,29 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(t.paused(self.old.store))
         self.old.store.require_tx_ready()
 
+    async def test_bad_scene_blocks_pause_and_an_invalid_final_copy_stays_fenced(self):
+        rows = self.old.store.get('native_scenes_v1')
+        rows[0]['members'][0]['brightness'] = 999
+        self.old.store.set('native_scenes_v1', rows)
+        bad = b.snapshot_db(self.old.store.db)
+        response = await self.client.post('/api/backup/transfer', headers=self.headers, json=self.start)
+        self.assertEqual((await response.json())['error'], 'invalid_scenes')
+        self.assertFalse(self.restarts)
+        self.assertIsNone(t.paused(self.old.store))
+        rows[0]['members'][0]['brightness'] = 128
+        self.old.store.set('native_scenes_v1', rows)
+        await self.pause()
+        await self.reopen()
+        before = self.bridge.status()
+        req = dict(revision=before['revision'], unencrypted=True)
+        with patch.object(t, 'portable_copy', return_value=bad):
+            response = await self.frozen.post('/api/transfer/export', headers=self.headers, json=req)
+        self.assertEqual((await response.json())['error'], 'invalid_scenes')
+        self.assertEqual(self.bridge.status(), before)
+        self.assertFalse(before['exported'])
+        self.assertTrue(t.paused(self.old.store))
+        self.assertFalse(self.old.transport.frames)
+
     async def test_owner_origin_guard_and_unencrypted_choice(self):
         self.config['trusted_lan_backups'] = False
         self.manager.trusted_lan_backups = False

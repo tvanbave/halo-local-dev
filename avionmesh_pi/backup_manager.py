@@ -57,6 +57,18 @@ def check_version(version):
         fail('backup_version_unsupported', 'Update this bridge to the backup version or newer before restoring.')
 
 
+def verified_archive(database, settings, password, *, unencrypted, **metadata):
+    """Check the exact file as a replacement Pi would, without touching a live Store."""
+    archive = encode_backup(database, settings, password, unencrypted=unencrypted, **metadata)
+    decoded = decode_backup(archive, password)
+    check_version(decoded['version'])
+    # Matching the destination's current mesh and operation history belongs to
+    # restore preview/apply. A portable file need not match any running bridge.
+    validate_restored_database(decoded['database'], backup_digest=hashlib.sha256(archive).hexdigest(),
+                               created_at=decoded['created_at'])
+    return archive, decoded
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
@@ -352,7 +364,7 @@ class BackupManager:
                 self.runtime.operation.release()
 
     async def full_archive(self, password, plain, *, during_update=False):
-        """Build and read back a full portable archive under the caller's backup lock."""
+        """Capture under the short write locks, then check off the event loop."""
         database, settings = await self.capture(during_update=True) if during_update else await self.capture()
         if database is None:
             fail('backup_unavailable', 'There is no installation to back up yet.')
@@ -360,8 +372,7 @@ class BackupManager:
         # must not grant future administrative access to this source Pi.
         if self.trusted_lan_backups:
             settings = dict(settings, api_token=secrets.token_urlsafe(32))
-        archive = await asyncio.to_thread(encode_backup, database, settings, password, unencrypted=plain)
-        return archive, await asyncio.to_thread(decode_backup, archive, password)
+        return await asyncio.to_thread(verified_archive, database, settings, password, unencrypted=plain)
 
     async def create(self, data):
         plain = (self.trusted_lan_backups and isinstance(data, dict) and set(data) == {'unencrypted'}

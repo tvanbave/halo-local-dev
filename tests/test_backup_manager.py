@@ -33,14 +33,15 @@ def metadata(path):
 
 
 class SyntheticInstallation:
-    def __init__(self, root):
+    def __init__(self, root, *, imported=None):
         self.root = root
         self.lock = q.installation_lock(root); self.lock.__enter__()
         with redirect_stdout(io.StringIO()): self.token = q.password(root)
-        self.config = q.initialize(root, HOST, PORT, 'hci0')
+        self.config = q.initialize(root, HOST, PORT, 'hci0', imported=imported)
         self.key = derive_mcp_key(private_text(self.config['mesh_passphrase_file']))
         self.store = Store(self.config['state_directory'], self.key)
-        self.store.import_inventory(copy.deepcopy(INVENTORY))
+        if imported is None:
+            self.store.import_inventory(copy.deepcopy(INVENTORY))
         self.store.set('device_rooms', {'40001':'Synthetic room','40002':'Synthetic room'})
         self.transport = FakeTransport()
         self.runtime = Runtime(self.store, self.key, self.transport, node=self.config['node'])

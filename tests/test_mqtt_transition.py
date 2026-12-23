@@ -19,15 +19,15 @@ class TransitionCommands(reliability.MqttReliabilityTests):
 
     async def test_transition_zero_is_accepted_and_ignored(self):
         self.send_values(40001, state='ON', brightness=120, transition=0)
-        self.assertEqual(self.mqtt.commands[40001].values, {'state': 'ON', 'brightness': 120})
+        self.assertEqual(self.mqtt.commands[0].values, {'state': 'ON', 'brightness': 120})
         self.assertEqual(self.mqtt.counts['transition_ignored'], 1)
         self.assertEqual(self.mqtt.counts['invalid_command'], 0)
 
     async def test_fractional_transition_with_colour_and_off(self):
         self.send_values(40001, color_temp=4000, transition=2.5)
-        self.assertEqual(self.mqtt.commands[40001].values, {'color_temp': 4000})
+        self.assertEqual(self.mqtt.commands[0].values, {'color_temp': 4000})
         self.send_values(40001, state='OFF', transition=1)
-        self.assertEqual(self.mqtt.commands[40001].values, {'state': 'OFF'})
+        self.assertEqual(self.mqtt.commands[0].values, {'state': 'OFF'})
         self.assertEqual(self.mqtt.counts['transition_ignored'], 2)
         self.assertEqual(self.mqtt.counts['invalid_command'], 0)
 
@@ -46,14 +46,14 @@ class TransitionCommands(reliability.MqttReliabilityTests):
                      '{"state": "ON", "transition": 1e9}', '{"state": "ON", "transition": NaN}',
                      '{"state": "ON", "transition": Infinity}', '{"transition": 0}'):
             self.raw(40001, text)
-        self.assertNotIn(40001, self.mqtt.commands)
+        self.assertFalse(self.mqtt.commands)
         self.assertEqual(self.mqtt.counts['invalid_command'], 8)
         self.assertEqual(self.mqtt.counts['transition_ignored'], 0)
 
     async def test_other_unknown_fields_still_reject_the_command(self):
         self.send_values(40001, state='ON', flash='short')
         self.send_values(40001, state='ON', effect='colorloop', transition=0)
-        self.assertNotIn(40001, self.mqtt.commands)
+        self.assertFalse(self.mqtt.commands)
         self.assertEqual(self.mqtt.counts['invalid_command'], 2)
         self.assertEqual(self.mqtt.counts['transition_ignored'], 0)
 
@@ -64,9 +64,9 @@ class TransitionCommands(reliability.MqttReliabilityTests):
         self.store.import_inventory(inventory)
         reload_inventory(self.runtime)
         self.send_values(40001, brightness=200, transition=0)
-        self.assertNotIn(40001, self.mqtt.commands)
+        self.assertFalse(self.mqtt.commands)
         self.send_values(40001, state='ON', transition=0)
-        self.assertEqual(self.mqtt.commands[40001].values, {'state': 'ON'})
+        self.assertEqual(self.mqtt.commands[0].values, {'state': 'ON'})
         self.assertEqual((self.mqtt.counts['invalid_command'], self.mqtt.counts['transition_ignored']), (1, 1))
 
     # Inherited tests run in their own module.

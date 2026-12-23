@@ -61,19 +61,23 @@ class BatteryMappingCache:
             records[str(target)] = {'state': 'revoked', 'reason': reason}
             self._save(records)
 
-    def _context(self, target, table):
+    def _context(self, target, table, *, history=None):
         r = self.runtime
-        inventory = r.store.inventory()
+        inventory = r.store.inventory() if history is None else history.inventory
         devices = [d for d in inventory['devices'] if d['device_id'] == target]
-        retired_addresses = r.store.get('retired_addresses', [])
-        retired_claims = r.store.get('retired_claims', [])
+        retired_addresses = r.store.get('retired_addresses', []) if history is None else history.retired_addresses
+        retired_claims = r.store.get('retired_claims', []) if history is None else history.retired_claims
         if (not isinstance(retired_addresses, list) or any(type(value) is not int for value in retired_addresses)
                 or not isinstance(retired_claims, list) or any(not isinstance(value, str) or not value for value in retired_claims)
                 or len(devices) != 1 or devices[0]['product_id'] != 126 or target in retired_addresses):
             return None
         device = devices[0]
-        all_journals = r.store.journals()
-        journals = [j for j in all_journals if j['target'] == target]
+        if history is None:
+            claim_history = r.store.journals()
+            journals = [j for j in claim_history if j['target'] == target]
+        else:
+            claim_history = history.claims
+            journals = history.by_target.get(target, [])
         claims = [j for j in journals if j['kind'] == 'claim']
         identities = set()
         for claim in claims:
@@ -84,7 +88,7 @@ class BatteryMappingCache:
             identities.add(identity.lower())
         # Same-UUID claims at another address are related identity history, even
         # though unrelated controllers and their retirement must not affect us.
-        peers = [j for j in all_journals if j['kind'] == 'claim' and j['target'] != target
+        peers = [j for j in claim_history if j['kind'] == 'claim' and j['target'] != target
                  and isinstance(j['detail'].get('uuid'), str) and j['detail']['uuid'].lower() in identities]
         if any(j['status'] == 'verified' and j['id'] not in retired_claims for j in peers):
             return None
@@ -94,10 +98,15 @@ class BatteryMappingCache:
             return None
         if any(j['status'] in PENDING for j in journals):
             return None
-        row = r.store.db.execute('SELECT snapshot FROM bindings WHERE target=?', (target,)).fetchone()
-        if not row or json.loads(row[0]) != table:
-            return None
-        owned = owned_targets(r.store, target)
+        if history is None:
+            row = r.store.db.execute('SELECT snapshot FROM bindings WHERE target=?', (target,)).fetchone()
+            if not row or json.loads(row[0]) != table:
+                return None
+            owned = owned_targets(r.store, target)
+        else:
+            if history.bindings.get(target) != table:
+                return None
+            owned = history.owned(target)
         slots = [row['slot'] for row in table['slots']
                  if row['flags'] == 8 and row['level'] == 255
                  and owned.get(row['target'], {}).get('slot') == row['slot']
@@ -106,7 +115,7 @@ class BatteryMappingCache:
             return None
         # Scope stale routing evidence to its real dependencies. Names and room
         # labels do not change assignments; unrelated inventory is irrelevant.
-        # Exposure remains significant, and owned_targets still checks exact
+        # Exposure remains significant, and ownership still checks exact
         # protected reservations, competing observed sources and stored tables.
         return {'schema': CONTEXT_SCHEMA, 'sha256': _digest({
                     'device': {key: value for key, value in device.items() if key != 'name'},
@@ -136,6 +145,10 @@ class BatteryMappingCache:
         self._save(records)
 
     def mapping(self, target):
+        # Event routing and readback must always recheck current evidence.
+        return self._mapping(target, history=None)
+
+    def _mapping(self, target, *, history):
         if getattr(self.runtime, 'preview_only', False):
             return None
         record = self._records().get(str(target), {})
@@ -146,7 +159,7 @@ class BatteryMappingCache:
             return None
         table = _table(record.get('table'))
         try:
-            context = self._context(target, table) if table is not None else None
+            context = self._context(target, table, history=history) if table is not None else None
         except (KeyError, TypeError, ValueError, AttributeError, IndexError):
             context = None
         if context is None or context != record.get('context'):
@@ -155,8 +168,8 @@ class BatteryMappingCache:
         return dict(copy.deepcopy(table), mapping_evidence='cached_table',
                     cached_slots=list(context['slots']), assignment_read_back=False)
 
-    def status(self, target):
-        mapping = self.mapping(target)
+    def status(self, target, *, history=None):
+        mapping = self._mapping(target, history=history)
         record = self._records().get(str(target), {})
         return {'status': 'cached' if mapping else record.get('state', 'unavailable'),
                 'reason': record.get('reason'), 'assignment_read_back': False,

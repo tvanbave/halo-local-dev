@@ -222,8 +222,12 @@ class GroupFeedbackTests(unittest.IsolatedAsyncioTestCase):
         await self.worker(lambda: self.runtime.observation_refresh_progress['passes'] >= 2, settle=0)
         reads = self.reads()
         self.assertEqual([p.payload[1] for _, p in reads[:2]], [10, 10])
-        self.assertEqual(len(reads), 22)
-        self.assertEqual(sum(p.payload[1] == 29 for _, p in reads), 10)
+        # Both feedback replies are still fresh. Each lamp needs just one
+        # power and one colour read across the feedback and periodic passes.
+        self.assertCountEqual([(p.mcp_address, p.payload[1]) for _, p in reads],
+                              [(target, noun) for target in range(40001, 40011) for noun in (10, 29)])
+        self.assertEqual(self.runtime.status()['radio_usage']['since_start'],
+                         {'other': 1, 'feedback': 2, 'routine': 18})
 
     async def test_periodic_pass_preempts_unrelated_next_member_for_new_feedback(self):
         self.inventory['groups'][1]['members'] = [40009, 40010]

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="Development build 0.5.0.dev108" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev108-orange">
+  <img alt="Development build 0.5.0.dev109" src="https://img.shields.io/badge/status-development%20build%200.5.0.dev109-orange">
   <img alt="Runs on Raspberry Pi" src="https://img.shields.io/badge/runs%20on-Raspberry%20Pi-c51a4a">
   <img alt="Local control, no cloud login for daily use" src="https://img.shields.io/badge/control-local%2C%20no%20cloud%20login-2c68a8">
   <img alt="Licence LGPL-3.0-only" src="https://img.shields.io/badge/licence-LGPL--3.0--only-blue">
@@ -33,9 +33,9 @@
 </p>
 
 > [!IMPORTANT]
-> **Development build: 0.5.0.dev108.** This build is for experienced testers, not
-> a one-click replacement for the app. Full hardware parity and unattended recovery
-> are still being tested; read [Hardware status](#hardware-status) before you rely on it.
+> **Development build: 0.5.0.dev109.** This build is for experienced testers.
+> Full hardware parity and unattended recovery are still being tested.
+> Read [Hardware status](#hardware-status) before you rely on it.
 > HALO Local is not an official Cooper Lighting or Avi-on product, and it is not
 > affiliated with or endorsed by either company.
 
@@ -61,7 +61,9 @@
   lights it includes.
 - **Home Assistant when you want it.** Connect your existing MQTT broker and share
   only the devices, groups and scenes you choose. No broker is needed to start or to
-  use native lighting control.
+  use native lighting control. Queued MQTT commands keep their arrival order across
+  lights, groups and scenes. Only consecutive changes to the same light or group
+  can be combined.
 - **Wall controls that start automations.** A keypad button or an Accessory Dimmer
   can switch HALO lights directly over Bluetooth, or be handed to **Home Assistant**.
   There each press is an event that can trigger any automation: HALO lights, lights
@@ -71,9 +73,11 @@
 - **Keep a full backup.** Download a full `.halobackup` in Settings or schedule
   daily or weekly backups. An optional encrypted copy can go to a mounted folder.
   For a planned move, [pause the old Pi and download a final backup](docs/BACKUP.md#transfer-to-a-replacement-pi).
-  Restore on an empty replacement Pi has passed offline tests.
+  The bridge checks each new file by rebuilding the saved database in temporary
+  storage. Restore on an empty replacement Pi has passed offline tests.
 - **Check bridge health.** Settings shows uptime, the current Bluetooth relay,
-  MQTT status, fresh light readings and pending operations. It also reminds you
+  MQTT status, fresh light readings, pending operations and
+  [remaining radio sends](docs/SETUP.md#radio-sends). It also reminds you
   when a backup is due. Updates started in Settings from dev108 onward keep
   the last three pre-update backups on the Pi.
 - **Careful with your mesh.** Uncertain writes are never retried by refreshes or

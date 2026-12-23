@@ -4,6 +4,7 @@ A protected group name is never proof of ownership. Targets remain burned and
 protected after retirement; only an exact retained reservation can be managed.
 """
 import json
+from functools import cached_property
 
 
 PARTIAL_SETUP_SCHEMA = 'keypad-setup-partial-resolution-v1'
@@ -148,6 +149,37 @@ def owned_assignments(owner, journals, groups, *, retired=(), sources=None, bind
 def stored_tables(store):
     """Include stale tables: losing freshness is not permission to reuse a target."""
     return {target: json.loads(raw) for target, raw in store.db.execute('SELECT target,snapshot FROM bindings')}
+
+
+class ControllerHistory:
+    """Read-only evidence for one synchronous presentation pass, never dispatch."""
+
+    def __init__(self, store, inventory, journals):
+        self._store = store
+        self.inventory = inventory
+        self.retired_addresses = store.get('retired_addresses', [])
+        self.retired_claims = store.get('retired_claims', [])
+        self.sources = store.get('target_sources', {})
+        self.by_target = {}
+        self.claims = []
+        for journal in journals:
+            # Preserve receipt order, including cancellations resolved by readback.
+            self.by_target.setdefault(journal['target'], []).append(journal)
+            if journal['kind'] == 'claim':
+                self.claims.append(journal)
+
+    @cached_property
+    def bindings(self):
+        return stored_tables(self._store)
+
+    def owned(self, owner):
+        receipts = self.by_target.get(owner, ())
+        if owner in self.retired_addresses or not any(
+                j['kind'] in ('keypad_setup', 'keypad_edit') for j in receipts):
+            return {}
+        return owned_assignments(owner, receipts, self.inventory.get('groups', []),
+                                 retired=self.retired_addresses, sources=self.sources,
+                                 bindings=self.bindings)
 
 
 def owned_targets(store, owner):

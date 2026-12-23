@@ -334,7 +334,8 @@ async def _serve_once(config, restart, restart_event):
             runtime.capabilities.get('startup_light_read') is not False)
         if refresh:
             tasks.append(asyncio.create_task(runtime.observation_refresh(
-                broadcast_startup=runtime.capabilities.get('startup_light_read') is not False)))
+                broadcast_startup=runtime.capabilities.get('startup_light_read') is not False,
+                shared_reads=os.environ.get('HALO_SHARED_STATUS_READS', '').strip().lower() == 'true')))
         elif runtime.capabilities.get('startup_light_read') is not False:
             tasks.append(asyncio.create_task(runtime.startup_read(broadcast_startup=True)))
         # Unlike gather(), wait() does not cancel/join children before entering

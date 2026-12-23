@@ -12,7 +12,7 @@ import re
 import sqlite3
 import tempfile
 
-from . import backup
+from . import backup, installation_backup
 from .bridge import load_devices
 from .migration import canonical_digest, MAX_SEQUENCE, SOURCE
 
@@ -159,6 +159,16 @@ def _read_database(data):
         bindings = {r[0]: dict(snapshot=backup._json(r[1]), verified=r[2]) for r in binding_rows}
         if len(journals) != len(journal_rows) or len(bindings) != len(binding_rows):
             _fail('invalid_state', 'The saved database contains duplicate identities.')
+        # Store reserves every saved slot target at startup, including stale
+        # bindings. Do not assume that clearing the verification flag hides it.
+        for binding in bindings.values():
+            slots = binding['snapshot'].get('slots')
+            if not isinstance(slots, list) or any(not isinstance(slot, dict)
+                    or type(slot.get('target')) is not int or not 0 <= slot['target'] <= 65535 for slot in slots):
+                _fail('invalid_state', 'The saved controller bindings are invalid.')
+        local_modes = metadata.get('local_modes', [])
+        if not isinstance(local_modes, list) or any(type(i) is not int for i in local_modes):
+            _fail('invalid_state', 'The saved controller modes are invalid.')
         _admission(metadata)
         inventory = _inventory(metadata.get('inventory', {'devices': [], 'groups': []}))
         ids = {d['device_id'] for d in inventory['devices']}
@@ -306,19 +316,20 @@ def _prepare(candidate_bytes, *, backup_digest, created_at, current_bytes=None):
 
 
 def validate_restored_database(candidate_bytes, *, backup_digest, created_at, current_bytes=None):
-    """Preview only. The caller still must confirm writer shutdown before apply."""
-    _, report = _prepare(candidate_bytes, backup_digest=backup_digest, created_at=created_at, current_bytes=current_bytes)
+    """Rehearse the actual rebuild on disposable bytes, without installing it."""
+    _, report = prepare_restored_database(candidate_bytes, backup_digest=backup_digest,
+                                          created_at=created_at, current_bytes=current_bytes)
     return report
 
 
 def prepare_restored_database(candidate_bytes, *, backup_digest, created_at, current_bytes=None):
-    """Return staged bytes/report after the caller's explicit restore review.
+    """Return staged bytes/report for a disposable check or a reviewed restore.
 
     This does not stop any bridge or install/start the result. The caller must
     hold its installation lock and shut down its runtime before replacing files.
     """
-    chosen, report = _prepare(candidate_bytes, backup_digest=backup_digest, created_at=created_at, current_bytes=current_bytes)
     try:
+        chosen, report = _prepare(candidate_bytes, backup_digest=backup_digest, created_at=created_at, current_bytes=current_bytes)
         with tempfile.TemporaryDirectory(prefix='halo-restored-state-') as folder:
             path = Path(folder) / 'bridge.sqlite3'
             db = sqlite3.connect(path)
@@ -336,6 +347,10 @@ def prepare_restored_database(candidate_bytes, *, backup_digest, created_at, cur
             finally:
                 db.close()
             path.chmod(0o600)
+            # Rewriting rows and adding the restore receipt can grow a database
+            # that fit in the archive beyond make_installation's portable limit.
+            if path.stat().st_size > installation_backup.MAX_DATABASE_BYTES:
+                _fail('restore_too_large', 'The rebuilt database exceeds the 8 MiB restore limit.')
             result = path.read_bytes()
         _read_database(result)
         return result, report

@@ -104,6 +104,42 @@ const ready=()=>({status:'ready',locations:[{id:'house',name:'Home',matching_mes
   await notes.getByRole('button',{name:'Check MQTT'}).waitFor();
   assert(!s.calls.some(c=>c.method==='POST'));
  },mobile);
+ for(const mobile of [false,true])await scenario('radio-usage-'+(mobile?'phone':'desktop'),async(p,s)=>{
+  const usage=s.snapshot.status.radio_usage={remaining:16000000,sample_minutes:8,per_day:null,
+   days_remaining:null,warning:null,shared_fields:['brightness','color_temp'],
+   since_start:{startup:4,feedback:13,routine:80,checks:2,other:5}};
+  const sync=()=>p.evaluate(d=>applySnapshot(d),clone(s.snapshot));
+  await p.locator('#mqttHost').fill('unsaved.example.invalid');
+  await sync();
+  const health=p.locator('.bridge-health');
+  await health.getByText(/Estimate available after one hour/).waitFor();
+  assert.equal(await p.locator('#mqttHost').inputValue(),'unsaved.example.invalid');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),'mqttHost');
+  Object.assign(usage,{sample_minutes:60,remaining:8000000,per_day:32000,days_remaining:250,warning:'low'});
+  await sync();
+  await health.getByText(/about 250 days left at this rate/).waitFor();
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await p.evaluate(()=>go('home'));
+  await p.getByText('Plan ahead for the radio send limit').waitFor();
+  await p.getByRole('button',{name:'Open diagnostics'}).click();
+  const card=p.locator('.radio-usage');
+  await card.waitFor();
+  assert((await card.innerText()).includes('power and brightness, colour temperature'));
+  assert.equal(await card.locator('dt:has-text("Sample duration") + dd').innerText(),'1 h 0 min');
+  for(const [label,count] of [['Startup readings',4],['Routine readings',80],['Command feedback',13],
+                              ['Background checks',2],['Commands and other work',5]]){
+   assert.equal(await card.locator('dt:has-text("'+label+'") + dd').innerText(),String(count));
+  }
+  Object.assign(usage,{remaining:100,days_remaining:0,warning:'critical',shared_fields:[]});
+  await sync();
+  await card.getByText(/under 1 day/).waitFor();
+  assert((await card.innerText()).includes('Individual checks only'));
+  Object.assign(usage,{remaining:0,warning:'exhausted'});
+  await sync();
+  await card.getByText('Limit reached').waitFor();
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  assert(!s.calls.some(c=>c.method==='POST'));
+ },mobile);
  for(const mobile of [false,true])await scenario('diagnostics-'+(mobile?'phone':'desktop'),async(p,s)=>{
   s.handlers['GET /api/settings/relay']=({send})=>send({candidates:[{address:'02:00:00:00:00:01',name:'Theatre 1'}]});
   await p.evaluate(()=>{

@@ -341,3 +341,31 @@ class HandoffTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.read_state()['phase'], 'complete')
             self.assertFalse(fixture.runtime.maintenance)
             self.assertFalse(fixture.transport.frames)
+
+    async def test_unrestorable_snapshot_cancels_real_handoff_before_restart(self):
+        from avionmesh_pi.backup_manager import BackupManager
+        from test_backup_manager import SyntheticInstallation
+        fixture = SyntheticInstallation(Path(self.folder.name).resolve() / 'data')
+        self.addAsyncCleanup(fixture.close)
+        backup = fixture.runtime.backup_manager = BackupManager(fixture.runtime, fixture.config)
+        updater = web.BridgeUpdates(fixture.runtime, self.busy)
+        updater.latest = NEXT
+        updater.checked = time.monotonic()
+        scenes = fixture.store.get('native_scenes_v1')
+        scenes[0]['members'][0]['brightness'] = 999
+        fixture.store.set('native_scenes_v1', scenes)
+        with patch.object(host.Installation, 'prepare', return_value=()), patch.object(host.Installation, 'apply') as install:
+            helper = asyncio.create_task(self.serve_once())
+            await updater.install(self.confirm)
+            await asyncio.wait_for(helper, 15)
+            await updater.task
+            install.assert_not_called()
+            helper = asyncio.create_task(self.serve_once())
+            job = (await updater.status())['job']
+            await helper
+        self.assertEqual(job['phase'], 'failed')
+        self.assertIn('scene', job['message'])
+        self.assertNotIn('Synthetic scene', json.dumps(job))
+        self.assertFalse(updater.restarting or fixture.runtime.maintenance or backup.lock.locked())
+        self.assertFalse(backup.schedule.updates.files)
+        self.assertFalse(fixture.transport.frames)

@@ -60,6 +60,37 @@ class MqttReliabilityWireTests(lab.WholeServiceTests):
         self.assertEqual([packet.payload[5] for packet in setters], [99])
         await lab.eventually(lambda: json.loads(self.broker.retained.get(self.prefix + '/light/40002/state', b'{}')).get('brightness') == 99)
 
+    async def test_overlapping_group_and_lamp_finish_in_arrival_order_while_radio_busy(self):
+        # Group 291 contains lamp 40002. Use an accepted transition as a receipt
+        # counter so we know the last packet is queued before releasing the lock,
+        # independently of how many requests were merged or dispatched.
+        group, lamp = 291, 40002
+        on, off = {'state': 'ON'}, {'state': 'OFF'}
+        cases = [
+            ([(group, on), (lamp, on), (group, off)], 0, None),
+            ([(lamp, off), (group, off), (lamp, on)], 255, None),
+            ([(group, on), (group, off), (lamp, on)], 255, None),
+            ([(group, {'brightness': 96}), (lamp, {'brightness': 201}),
+              (group, {'color_temp': 4100})], 201, 4100),
+        ]
+        received = 0
+        for changes, brightness, kelvin in cases:
+            with self.subTest(changes=changes):
+                async with self.runtime.operation:
+                    for index, (target, values) in enumerate(changes):
+                        await self.broker.publish(f'{self.prefix}/light/{target}/set',
+                                                  json.dumps(dict(values, transition=0)))
+                        received += 1
+                        if index == 0:
+                            await lab.eventually(lambda: self.runtime._foreground_requests == 1)
+                    await lab.eventually(lambda: self.runtime.mqtt_metrics()['counters'].get('transition_ignored') == received)
+                await lab.eventually(lambda: not self.runtime.mqtt_metrics()['queued_commands']
+                                     and not self.runtime._foreground_requests)
+                self.assertEqual(self.relay.brightness, brightness)
+                if kelvin is not None:
+                    self.assertEqual(self.relay.kelvin, kelvin)
+        self.assertEqual(self.runtime.mqtt_metrics()['counters'].get('command_failed', 0), 0)
+
     async def test_broker_reconnect_preserves_inflight_local_verification(self):
         held, emit, intercepted = self.hold_first_brightness()
         generation, connections = self.runtime.generation, self.broker.connects

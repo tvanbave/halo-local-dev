@@ -12,6 +12,7 @@ from .diagnostics import Diagnostics
 from .dimmer_control import confirm_legacy_direct_tap
 from .relay_identity import RelayIdentity
 from .relay_health import RelayHealth
+from .radio_usage import RadioUsage
 from .mesh_reports import MeshReports
 from .timing import CommandTimings
 from .errors import OperationNotStarted
@@ -26,8 +27,23 @@ FEEDBACK_RECHECK_MS = 600
 BLUETOOTH_STARTUP_FAILURE_NOTICE = 3
 UNANSWERED_POWER_READ_NOTICE = 3
 PUBLICATION_RETRY_SECONDS = 15
+# The MQTT freshness window is two minutes. Revisit idle fields at about
+# the halfway point so a failed collection can still be followed up.
+IDLE_READING_MS = 60_000
+SHARED_READ_MIN_LIGHTS = 4
+FIELD_GAP_SECONDS = .15
 # dev99: how long HA keeps seeing lights available after the Bluetooth link drops.
 AVAILABILITY_HOLD_MS = 90_000
+
+
+def _routine_read_age(count, cadence, gap, shared):
+    """Leave a full sweep of headroom before the two-minute freshness limit."""
+    if shared:
+        return IDLE_READING_MS
+    # Reserve half a second per reply plus inter-field pacing and five
+    # seconds of margin. A slow link can still exceed this estimate.
+    lead = cadence + count * (gap + FIELD_GAP_SECONDS + 1) + 5
+    return min(IDLE_READING_MS, max(1, 120_000 - int(lead * 1000)))
 
 
 class _BackgroundReadInterrupted(RuntimeError):
@@ -57,6 +73,7 @@ class Runtime:
     def __init__(self, store, key, transport, node="pi_lab", clock=None):
         self.store, self.key, self.transport = store, key, transport
         self.clock = clock or (lambda: int(time.monotonic() * 1000))
+        self.radio_usage = RadioUsage(self.clock())
         self.core = Bridge(load_devices(store.inventory()["devices"]), key, node)
         self.core.controllers.local_modes = set(store.get("local_modes", []))
         self.sink = lambda message: None
@@ -88,6 +105,9 @@ class Runtime:
         self._unanswered_power_reads = {}  # Presentation only, scoped to this mesh session.
         self.startup_read_progress = None
         self.startup_broadcast_progress = None
+        # Scheduling evidence only. Never substitute it for a light reading.
+        self._shared_reads = {}
+        self._shared_enabled = False
         self.observation_refresh_progress = None
         self.keypad_binding_refresher = None
         self._observation_task = None
@@ -103,6 +123,7 @@ class Runtime:
         self._foreground_waiters = 0
         self._foreground_pending = asyncio.Event()
         self._background_read_task = None
+        self._background_purpose = None
         self._relay_probe_task = None
         self.availability_hold_until = None
         self._held_availability = set()
@@ -231,6 +252,9 @@ class Runtime:
                     and self.core.devices[target].product_id in LIGHTS
                     and target not in self.quarantined()}
         self.generation += 1
+        # Startup coverage belongs to one relay and inventory. A session
+        # change between sweeps must retire it just like a mid-read change.
+        self._shared_reads.clear()
         self._unanswered_power_reads.clear()
         self._group_refresh.clear()
         self._feedback_fields.clear()
@@ -329,7 +353,8 @@ class Runtime:
         self.publish_groups()
         self.emit(scene_publications(self))
 
-    def status(self):
+    def status(self, *, journals=None):
+        history = sequence_status(self.store)
         return {"mesh_ready": self.mesh_ready, "mqtt_ready": self.mqtt_ready,
                 "relay_scan_number": getattr(self.transport, "scan_number", None),
                 "relay_identity": self.relay_identity.recorded,
@@ -350,8 +375,11 @@ class Runtime:
                 "publication_refresh": dict(self.publication_refresh, due=self.publication_refresh_due),
                 "publication_pending": sum(j['kind'] in ('remove', 'external_reset')
                     and j['status'] == 'verified' and j['detail'].get('publication_pending') is True
-                    for j in self.store.journals()),
-                "sequence_history": sequence_status(self.store),
+                    for j in (self.store.journals() if journals is None else journals)),
+                "sequence_history": history,
+                "radio_usage": dict(self.radio_usage.status(self.clock(), history['remaining']),
+                                    shared_enabled=self._shared_enabled,
+                                    shared_fields=sorted(self._shared_reads)),
                 "startup_broadcast": dict(self.startup_broadcast_progress) if self.startup_broadcast_progress else None,
                 "observation_refresh": dict(self.observation_refresh_progress) if self.observation_refresh_progress else None,
                 "scene_refresh": dict(self.scene_refresher.progress),
@@ -685,6 +713,8 @@ class Runtime:
         if not self.mesh_ready or not self.transport.ready:
             raise RuntimeError("Mesh is offline")
         sequence = self.store.allocate_sequence()  # committed before radio dispatch
+        purpose = self._background_purpose if asyncio.current_task() is self._background_read_task else None
+        self.radio_usage.record(self.clock(), purpose or 'other')
         frame = encrypt_mcp(plaintext, self.key, sequence)
         begun, session, accepted = self.clock(), self.diagnostics.session, False
         dispatch_started = False
@@ -808,7 +838,7 @@ class Runtime:
             self._observation_requested.set()
 
     @asynccontextmanager
-    async def _background_read(self):
+    async def _background_read(self, purpose='checks'):
         """Admit one background read only when foreground reservations are idle."""
         if self._foreground_requests:
             yield False
@@ -816,11 +846,13 @@ class Runtime:
         if self._background_read_task is not None:
             raise RuntimeError('A background observation is already active')
         self._background_read_task = asyncio.current_task()
+        self._background_purpose = purpose
         self._background_read_idle.clear()
         try:
             yield True
         finally:
             self._background_read_task = None
+            self._background_purpose = None
             self._background_read_idle.set()
 
     def _light_read_device(self, target):
@@ -851,30 +883,52 @@ class Runtime:
                 requested.add(field)
         return requested
 
-    def _missing_light_fields(self, device):
+    def _missing_light_fields(self, device, *, before=None):
+        """Fields absent from this session or last observed before the cutoff."""
         readings = self._light_observations(device.device_id)
         missing = set()
-        if 'brightness' not in readings and 'state' not in readings:
+        power = readings.get('brightness') or readings.get('state')
+        color = readings.get('color_temp')
+        if not power or (before is not None and power[1] < before):
             missing.add('brightness')
-        if device.product_id in COLOR_LIGHTS and 'color_temp' not in readings:
+        if device.product_id in COLOR_LIGHTS and (not color or (before is not None and color[1] < before)):
             missing.add('color_temp')
         return missing
 
     async def _startup_broadcast(self, generation):
-        """Request startup readings through one relay. Only observe() records replies."""
+        return await self._broadcast_readings(generation, startup=True)
+
+    async def _broadcast_readings(self, generation, *, startup=False):
+        """Use only the two startup Gets. Count new replies, never cached values.
+
+        Enable routine sharing separately for each well-answered field, then
+        retire it for this run if the response rate falls or the send fails.
+        The caller still checks missing fields individually after collection.
+        """
+        if not startup and not self._shared_enabled:
+            return False
         lights = [d for d in self.core.devices.values() if d.product_id in LIGHTS]
         if len(lights) < 2:
             return False
-        progress = self.startup_broadcast_progress = {
+        progress = {
             'state': 'starting', 'generation': generation, 'lights': len(lights),
             'power_sent': False, 'color_sent': False, 'power_known': 0, 'color_known': 0}
+        if startup:
+            self.startup_broadcast_progress = progress
+            self._shared_reads.clear()
         started = self.clock()
+        cutoff = None if startup else started - IDLE_READING_MS + 1
+        sent_fields = {}
+        dropped = self.transport.dropped
 
         def available():
             return (generation == self.generation and self.mesh_ready and self.transport.ready
                     and not self.operation.locked() and not self._foreground_requests
+                    and self._background_read_task is None and self.transport.dropped == dropped
                     and not self._group_refresh and not self._feedback_checks
-                    and self.clock() >= self._group_refresh_due and not self.store.journals(pending=True))
+                    and self.clock() >= self._group_refresh_due and not self.store.journals(pending=True)
+                    and not getattr(self, 'maintenance', False)
+                    and (startup or not self.diagnostics.active()))
 
         async def collect(seconds):
             # Group feedback wakes the worker early. Never hold either lock while listening.
@@ -890,7 +944,11 @@ class Runtime:
             for field, noun, sent in (('brightness', 10, 'power_sent'), ('color_temp', 29, 'color_sent')):
                 if not available():
                     break
-                if not any(field in self._missing_light_fields(d) for d in lights):
+                if not startup and (field not in self._shared_reads
+                        or started - self._shared_reads[field] < IDLE_READING_MS):
+                    continue
+                due = [d for d in lights if field in self._missing_light_fields(d, before=cutoff)]
+                if len(due) < (1 if startup else SHARED_READ_MIN_LIGHTS):
                     continue
                 if progress['power_sent']:
                     await collect(1.0)
@@ -899,44 +957,62 @@ class Runtime:
                 command = bytearray(model_command(0, 1, noun))
                 if noun == 10:
                     command[7] = 0xd0  # ESP broadcast tag: dimmer replies are never button presses.
-                async with self._background_read() as admitted:
+                async with self._background_read('startup' if startup else 'routine') as admitted:
                     if not admitted:
                         break
                     async with self.operation:
+                        sent_fields[field] = (self.clock(), due)
                         await self.send(bytes(command), generation=generation)
                 progress[sent] = True
                 progress['state'] = 'collecting'
-            if (progress['power_sent'] or progress['color_sent']) and any(self._missing_light_fields(d) for d in lights):
+            if any(field in self._missing_light_fields(d, before=since)
+                   for field, (since, due) in sent_fields.items() for d in due):
                 await collect(2.0)
         except (RuntimeError, ValueError, OSError, asyncio.TimeoutError):
             # An uncertain broadcast never counts as a miss or triggers another broadcast.
             progress['state'] = 'send_failed'
         if generation != self.generation or not self.mesh_ready or not self.transport.ready:
             progress['state'] = 'session_changed'
+            self._shared_reads.clear()
             return False
+        if self.transport.dropped != dropped or progress['state'] == 'send_failed':
+            self._shared_reads.clear()
+        for field, (since, due) in sent_fields.items():
+            answered = sum(field not in self._missing_light_fields(d, before=since) for d in due)
+            if (self._shared_enabled and len(due) >= SHARED_READ_MIN_LIGHTS and answered * 4 >= len(due) * 3
+                    and self.transport.dropped == dropped and progress['state'] != 'send_failed'):
+                self._shared_reads[field] = since
+            else:
+                self._shared_reads.pop(field, None)
         sent_any = progress['power_sent'] or progress['color_sent']
         if progress['state'] != 'send_failed':
             progress['state'] = 'finished' if sent_any else 'skipped'
-        progress['power_known'] = sum('brightness' not in self._missing_light_fields(d) for d in lights)
-        progress['color_known'] = sum(d.product_id in COLOR_LIGHTS and 'color_temp' not in self._missing_light_fields(d) for d in lights)
-        progress['elapsed_ms'] = self.clock() - started
+        if startup:
+            progress['power_known'] = sum('brightness' not in self._missing_light_fields(d) for d in lights)
+            progress['color_known'] = sum(d.product_id in COLOR_LIGHTS and 'color_temp' not in self._missing_light_fields(d) for d in lights)
+            progress['elapsed_ms'] = self.clock() - started
         return sent_any
 
-    async def read_light(self, target, *, field_gap=0, brightness_only=False, missing_only=False):
+    async def read_light(self, target, *, field_gap=0, brightness_only=False, missing_only=False, before=None):
         """Explicit local read, independent of HA exposure; never sends a setter."""
         device = self._light_read_device(target)
         generation, observed = self.generation, {}
         fields = (("brightness", 10), ("color_temp", 29)) if device.product_id in COLOR_LIGHTS and not brightness_only else (("brightness", 10),)
+        due_only = missing_only or before is not None
+        requested = False
         async with self.operation:
             for field, noun in fields:
                 if self._foreground_requests and self._background_read_task is asyncio.current_task():
                     break
-                if field != fields[0][0] and field_gap:
+                if due_only and field not in self._missing_light_fields(device, before=before):
+                    continue
+                if requested and field_gap:
                     await self._light_read_gap(field_gap)
                     if self._foreground_requests and self._background_read_task is asyncio.current_task():
                         break
-                if missing_only and field not in self._missing_light_fields(device):
-                    continue
+                    if due_only and field not in self._missing_light_fields(device, before=before):
+                        continue
+                requested = True
                 try:
                     reply = await self.exchange(model_command(target, 1, noun),
                         lambda packet, n=noun: packet.crypto_source == target
@@ -1389,7 +1465,8 @@ class Runtime:
         finally:
             self._observation_requested.clear()
 
-    async def observation_refresh(self, *, cadence=30, settle=5, gap=0.5, tick=1, broadcast_startup=False):
+    async def observation_refresh(self, *, cadence=30, settle=5, gap=0.5, tick=1, broadcast_startup=False,
+                                  shared_reads=False):
         """One MQTT-independent, paced read-only worker for the current session.
 
         Each light has its own lock scope and bounded read timeouts. Interactive
@@ -1409,11 +1486,18 @@ class Runtime:
         generation, next_pass, probes = None, 0, {}
         next_periodic_target = 0
         first_sweep_generation = None
+        # Periodic broadcasts require both explicit opt-in and good startup
+        # coverage. An opted-out startup never enables them later in a session.
+        self._shared_enabled = bool(broadcast_startup and shared_reads)
+        self._shared_reads.clear()
+        sweep_started = None
+        reading_age = IDLE_READING_MS
         try:
             while True:
                 if generation != self.generation:
                     generation, probes = self.generation, {}
                     next_periodic_target = 0
+                    sweep_started = None
                     next_pass = self.clock() + int(settle * 1000)
                     progress.update(state='settling', generation=generation)
                 self._recheck_feedback()
@@ -1439,6 +1523,19 @@ class Runtime:
                             refresh = dict(self._group_refresh)
                             targets = sorted(d.device_id for d in self.core.devices.values()
                                              if d.product_id in LIGHTS and d.device_id >= next_periodic_target) if periodic else sorted(refresh)
+                            if (periodic and not next_periodic_target and first_sweep_generation != generation
+                                    and progress['last_completed_generation'] == generation):
+                                # A shared sweep needs a full minute between broadcasts,
+                                # regardless of inventory size. For individual reads leave
+                                # extra time for per-light pacing on a large installation.
+                                sweep_started = self.clock()
+                                reading_age = _routine_read_age(len(targets), cadence, gap, self._shared_reads)
+                                if self._shared_reads:
+                                    await self._broadcast_readings(generation)
+                                    if (generation != self.generation or self._foreground_requests
+                                            or self._group_refresh or self._feedback_checks or self.operation.locked()
+                                            or not self.mesh_ready or not self.transport.ready):
+                                        continue
                             progress.update(state='running', lights=len(targets), answered=0, skipped=0, queries_sent=0)
                             preempted = False
                             for target in targets:
@@ -1459,17 +1556,24 @@ class Runtime:
                                 requested = set()
                                 fields = set(self._feedback_fields.get(target, {'brightness'}))
                                 try:
-                                    async with self._background_read() as admitted:
+                                    initial = first_sweep_generation == generation
+                                    purpose = ('startup' if initial else 'routine') if periodic else 'feedback'
+                                    async with self._background_read(purpose) as admitted:
                                         if not admitted:
                                             continue
                                         if periodic:
-                                            if first_sweep_generation == generation:
-                                                if not self._missing_light_fields(self.core.devices[target]):
-                                                    progress['answered'] += 1
-                                                    continue
-                                                result = await self.read_light(target, field_gap=0.15, missing_only=True)
-                                            else:
-                                                result = await self.read_light(target, field_gap=0.15)
+                                            # A long sweep can age a reading past its due
+                                            # time. Never ask twice for a field observed
+                                            # since this sweep began, including a shared
+                                            # reply or feedback during preemption.
+                                            before = (min(sweep_started, self.clock() - reading_age + 1)
+                                                      if sweep_started is not None else None)
+                                            if ((initial or before is not None)
+                                                    and not self._missing_light_fields(self.core.devices[target], before=before)):
+                                                progress['answered'] += 1
+                                                continue
+                                            result = await self.read_light(target, field_gap=FIELD_GAP_SECONDS,
+                                                                           missing_only=initial, before=before)
                                             progress['answered' if result['observed'] else 'skipped'] += 1
                                         else:
                                             begun = self.clock()
@@ -1563,7 +1667,7 @@ class Runtime:
                 if (self.operation.locked() or not self.mesh_ready or self._foreground_requests
                         or target not in self.core.devices):
                     raise RuntimeError('Light unavailable for startup read')
-                async with self._background_read() as admitted:
+                async with self._background_read('startup') as admitted:
                     if not admitted:
                         raise RuntimeError('Foreground request takes priority')
                     if missing_only and generation == self.generation:

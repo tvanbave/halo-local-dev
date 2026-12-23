@@ -14,8 +14,8 @@ import os
 from aiohttp import web
 
 from .backup_manager import (BackupManagerError, digest, export_settings, fail, now, portable_settings,
-                             snapshot_db, trusted_lan_backup_access)
-from .installation_backup import InstallationBackupError, encode_backup, decode_backup, inspect_database
+                             snapshot_db, trusted_lan_backup_access, verified_archive)
+from .installation_backup import InstallationBackupError, inspect_database
 from .restore_state import SUPERSEDED, RestoreStateError, validate_restored_database
 
 # Use the existing inhibit flag so an older bridge image also refuses to transmit.
@@ -91,10 +91,7 @@ def portable_copy(store, record):
 
 
 def verified_file(database, settings, password, plain, created):
-    archive = encode_backup(database, settings, password, unencrypted=plain, created_at=created)
-    decoded = decode_backup(archive, password)
-    validate_restored_database(decoded['database'], backup_digest=hashlib.sha256(archive).hexdigest(),
-                               created_at=decoded['created_at'])
+    archive, decoded = verified_archive(database, settings, password, unencrypted=plain, created_at=created)
     return dict(filename='halo-transfer-' + created.replace(':', '-') + '.halobackup',
                 archive=base64.b64encode(archive).decode('ascii'), summary=decoded['summary'])
 

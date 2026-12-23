@@ -349,7 +349,8 @@ class BackupTests(unittest.TestCase):
     def test_destination_parent_must_exist_and_be_private_without_symlinks(self):
         self.assert_error('unsafe_path', lambda: backup.create_backup(self.state, self.root / 'missing' / 'backup'))
         public = self.root / 'public'
-        public.mkdir(mode=0o755)
+        public.mkdir()
+        public.chmod(0o755)  # A preceding service test may have set a private process umask.
         self.assert_error('unsafe_permissions', lambda: backup.create_backup(self.state, public / 'backup'))
         alias = self.root / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)

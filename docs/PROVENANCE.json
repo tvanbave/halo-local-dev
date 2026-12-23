@@ -1,7 +1,7 @@
 {
   "export_format": 1,
-  "prepared_on": "2026-12-19",
-  "source_base_commit": "135ec74b238ec766d4b2335272adb170e749b86d",
+  "prepared_on": "2026-12-23",
+  "source_base_commit": "842d210354408eb40f9e7318b6e23f4844a827e7",
   "upstream": [
     "https://github.com/oyvindkinsey/recsrmesh-cpp",
     "https://github.com/oyvindkinsey/avionmesh-cpp",
@@ -111,7 +111,7 @@
       "sha256": "ee4862c39a5b8fb50094cef24cf84520238db4543cb4d5d71d81c15372511a0a"
     }
   ],
-  "private_development_provenance_sha256": "8585a461cc749f200556a306a67f01c70d908d3437abd6302a522c8da539f446",
+  "private_development_provenance_sha256": "7bb7c3a8a29cdbd0a34e21a15efffaec1646e9184f563a79497d0e9df817a366",
   "notes": [
     "Python/Linux port with local ESP extensions; not an upstream release.",
     "Original 104+ commit history and home-specific deployment evidence remain local.",

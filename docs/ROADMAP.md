@@ -1,5 +1,18 @@
 # Remaining work
 
+- Compare the [radio send estimate](SETUP.md#radio-sends) with a full day of
+  use on a test installation. Check shared status reads with delayed replies,
+  quiet relays, missing lights, keypad events and changing group levels before
+  considering a change to the default. Measure availability on installations
+  where a single sweep approaches the two-minute freshness limit.
+- Qualify a migration before the send limit. Rehearse a move with the original
+  bridge stopped, verify light, group, scene and controller behaviour and check
+  existing Home Assistant entities. A backup preserves the counter. Any future
+  replacement for an exhausted mesh needs its own supported commissioning path.
+- On a test bridge, interrupt a relay connection while sending an overlapping
+  group and light command. Check the final setting and confirm that scene recalls
+  and commands that may already have reached the mesh are never replayed.
+
 - Native scenes: creation, editing, removal, recovery and optional MQTT discovery
   are implemented, with set aside and forget for operations that cannot finish.
   Continue power-cycle/restart and larger-scene qualification, confirm on hardware

@@ -17,8 +17,9 @@ import secrets
 import sqlite3
 import stat
 
-from .backup_manager import BackupManagerError, fail, fsync_dir, replace_json, write_private
-from .installation_backup import MAX_ARCHIVE_BYTES, _password, _version, decode_backup, encode_backup
+from .backup_manager import BackupManagerError, fail, fsync_dir, replace_json, verified_archive, write_private
+from .installation_backup import InstallationBackupError, MAX_ARCHIVE_BYTES, _password, _version, decode_backup
+from .restore_state import RestoreStateError
 
 MIRROR = Path('/halo-backups')
 MARKER = '.halo-local-backups'
@@ -28,8 +29,27 @@ REMOTE_FAILURE = ('Saved on this Pi only. Check the mounted backup folder, marke
                   'Run the schedule again to create a new copy.')
 POLICY_FAILURE = 'Passwordless backups are disabled. Save this schedule with a backup password.'
 RETENTION_FAILURE = 'A saved file changed or could not be removed. Check the backup folder before rotating copies.'
+CHECK_FAILURE = 'Backup failed the restore check. Try a manual backup for details. Earlier copies were kept.'
+CHECK_FAILURES = {
+    'invalid_scenes': 'Backup failed the restore check. Review the saved scene definitions. Earlier copies were kept.',
+    'invalid_backup_settings': 'Backup failed the restore check. Review the saved bridge and MQTT settings.',
+    'sequence_exhausted': 'The radio counter is exhausted. A backup cannot reset it. Preserve this installation.',
+    'backup_too_large': 'The saved database exceeds the 8 MiB backup limit. Earlier copies were kept.',
+    'restore_too_large': 'The rebuilt database exceeds the 8 MiB restore limit. Earlier copies were kept.',
+    'backup_version_unsupported': 'This bridge cannot restore the backup version. Earlier copies were kept.',
+}
+_CHECK_MESSAGES = (CHECK_FAILURE, *CHECK_FAILURES.values())
 _FIELDS = {'enabled', 'day', 'time', 'keep', 'mirror', 'password'}
 _LOG = logging.getLogger(__name__)
+
+
+def backup_check_failure(error):
+    """Only fixed messages may enter the schedule, status or update job."""
+    if isinstance(error, (InstallationBackupError, RestoreStateError)):
+        return CHECK_FAILURES.get(error.code, CHECK_FAILURE)
+    if isinstance(error, BackupManagerError):
+        return CHECK_FAILURES.get(error.code)
+    return None
 
 
 def _utc():
@@ -217,8 +237,8 @@ class UpdateCopies:
                               sha256=hashlib.sha256(archive).hexdigest())
                 await asyncio.to_thread(self._save, record, archive)
                 self.error = None
-            except Exception:
-                self.error = 'Could not verify a pre-update copy. Check storage and permissions before updating.'
+            except Exception as exc:
+                self.error = backup_check_failure(exc) or 'Could not verify a pre-update copy. Check storage and permissions before updating.'
                 raise
 
     def export(self, record, password):
@@ -226,9 +246,8 @@ class UpdateCopies:
         decoded = decode_backup(_verified(self.folder, record), record['password'])
         # Never export an old bridge login, even if the owner's access mode changed.
         settings = dict(decoded['settings'], api_token=secrets.token_urlsafe(32))
-        archive = encode_backup(decoded['database'], settings, password, unencrypted=password is None,
-                                version=decoded['version'], created_at=decoded['created_at'])
-        decode_backup(archive, password)
+        archive, _ = verified_archive(decoded['database'], settings, password, unencrypted=password is None,
+                                      version=decoded['version'], created_at=decoded['created_at'])
         return dict(filename=_filename(record), archive=base64.b64encode(archive).decode('ascii'))
 
     async def download(self, manager, data):
@@ -255,6 +274,7 @@ class BackupSchedule:
         config = manager.config
         root = Path(config.get('_installation_root', config['state_directory']))
         self.path = root / 'backup-schedule.json'
+        self.check_detail = root / 'backup-schedule-check.json'
         self.folder = root / 'scheduled-backups'
         self.updates = UpdateCopies(root)
         self.mirror = MIRROR
@@ -274,8 +294,7 @@ class BackupSchedule:
                         or saved['enabled'] != (saved['next_run'] is not None)
                         or saved['enabled'] and (type(saved['next_run']) is not int or not 0 < saved['next_run'] < 253402300800)
                         or saved['last_attempt'] is not None and not re.fullmatch(r'[0-9:T-]{19}Z', saved['last_attempt'])
-                        or saved['error'] not in (None, LOCAL_FAILURE, REMOTE_FAILURE,
-                                                  POLICY_FAILURE, RETENTION_FAILURE)):
+                        or saved['error'] not in (None, LOCAL_FAILURE, REMOTE_FAILURE, POLICY_FAILURE, RETENTION_FAILURE)):
                     raise ValueError('Invalid schedule')
                 for records in (saved['files'], saved['copies']):
                     if not isinstance(records, list) or len(records) > MAX_KEEP + 1:
@@ -284,6 +303,8 @@ class BackupSchedule:
                         _filename(row)
                         if type(row['encrypted']) is not bool or not re.fullmatch('[a-f0-9]{64}', row['sha256']):
                             raise ValueError('Invalid backup record')
+                if saved['error'] == LOCAL_FAILURE:
+                    saved['error'] = self._check_message(saved)
                 self.state = saved
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             self.issue = 'Check the backup schedule file and its private permissions on the Pi.'
@@ -326,13 +347,38 @@ class BackupSchedule:
                     files=[dict(id=row['id'], created_at=row['created_at'], encrypted=row['encrypted'],
                                 copied=row['id'] in copied) for row in state['files']])
 
+    def _check_record(self, state, message):
+        # replace_json creates a new file for every attempt. Ignore stale
+        # details even when two manual runs share a timestamp and revision.
+        info = self.path.stat()
+        return dict(revision=state['revision'], attempted=state['last_attempt'],
+                    inode=info.st_ino, modified_ns=info.st_mtime_ns, message=message)
+
+    def _check_message(self, state):
+        try:
+            record = json.loads(_read(self.check_detail, 1024, private=True))
+            message = record.get('message') if isinstance(record, dict) else None
+            if message in _CHECK_MESSAGES and record == self._check_record(state, message):
+                return message
+        except (OSError, ValueError, RecursionError):
+            pass
+        return LOCAL_FAILURE
+
     def _persist(self, **changes):
         candidate = dict(self.state, **changes)
+        # dev108 rejects the entire catalogue on an unfamiliar error string.
+        # Keep that format readable. Only the optional explanation is separate.
+        detailed = candidate['error'] in _CHECK_MESSAGES
         try:
-            replace_json(self.path, candidate)
+            replace_json(self.path, dict(candidate, error=LOCAL_FAILURE) if detailed else candidate)
         except OSError:
             self.write_error = 'Could not save the schedule. Check this Pi’s storage.'
             fail('backup_schedule_write', self.write_error, 503)
+        if detailed:
+            try:
+                replace_json(self.check_detail, self._check_record(candidate, candidate['error']))
+            except OSError:
+                _LOG.warning('scheduled_backup_detail_unavailable')
         self.write_error = None
         self.state = candidate
 
@@ -437,12 +483,14 @@ class BackupSchedule:
         error = LOCAL_FAILURE
         try:
             keep = state['keep']
+            # Even a deferred trim from an interrupted run must wait until this
+            # snapshot has passed the full replacement restore check.
+            archive, decoded = await self.manager.full_archive(state['password'], state['password'] is None)
             if len(state['files']) > MAX_KEEP:
                 error = RETENTION_FAILURE
                 await asyncio.to_thread(_rotate, self.folder, state['files'], MAX_KEEP)
                 self._persist(files=state['files'][:MAX_KEEP])
                 error = LOCAL_FAILURE
-            archive, decoded = await self.manager.full_archive(state['password'], state['password'] is None)
             record = dict(id=secrets.token_hex(16), created_at=decoded['created_at'],
                           encrypted=state['password'] is not None, sha256=hashlib.sha256(archive).hexdigest())
             await asyncio.to_thread(_save, self.folder, record, archive)
@@ -464,12 +512,12 @@ class BackupSchedule:
                 raise
             if exc.code == 'backup_schedule_write':
                 raise
-            self._persist(last_attempt=attempt, next_run=due, error=error)
-        except Exception:
+            self._persist(last_attempt=attempt, next_run=due, error=backup_check_failure(exc) or error)
+        except Exception as exc:
             _LOG.warning('scheduled_backup_incomplete')
             if error == REMOTE_FAILURE and self.state['error'] == RETENTION_FAILURE:
                 error = RETENTION_FAILURE
-            self._persist(last_attempt=attempt, next_run=due, error=error)
+            self._persist(last_attempt=attempt, next_run=due, error=backup_check_failure(exc) or error)
 
     async def worker(self):
         while True:

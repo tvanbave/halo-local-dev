@@ -324,9 +324,9 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
                       'controllers': {str(k): v for k, v in CONTROLLERS.items()},
                       'color_temp': list(COLOR_LIGHTS)}})
 
-    def scene_snapshot():
+    def scene_snapshot(*, journals=None):
         try:
-            raw = runtime.scene_engine.status()
+            raw = runtime.scene_engine.status(presentation_history=journals)
         except Exception:
             # A damaged saved scene record must not take the whole page down.
             # Scenes pause; lights, controllers and every other page keep working.
@@ -511,8 +511,8 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
                     job_operations.get(target), instance)
         return result
 
-    def status_snapshot():
-        status = runtime.status()
+    def status_snapshot(*, journals=None):
+        status = runtime.status(journals=journals)
         schedule = getattr(getattr(runtime, 'backup_manager', None), 'schedule', None)
         status['backup_schedule_problem'] = bool(schedule and schedule.status()['error'])
         status['backup_reminder'] = schedule.reminder() if schedule else None
@@ -533,15 +533,20 @@ def create_app(runtime, token, *, read_only=False, trusted_lan_no_auth=False, al
         return web.json_response(status_snapshot())
 
     def snapshot_data():
-        data = dict(status=status_snapshot(), inventory=runtime.store.inventory(),
+        # Reuse this read only within the synchronous snapshot. Commands and
+        # the next request always see the latest inventory and receipts.
+        journals = runtime.store.journals()
+        inventory = runtime.store.inventory()
+        data = dict(status=status_snapshot(journals=journals), inventory=inventory,
                     device_states=runtime.device_states(), last_known_device_states=runtime.last_known_device_states(),
                     initial_light_status=runtime.initial_light_status(),
                     power_read_status=runtime.power_read_status(),
                     bindings=runtime.core.controllers.bindings,
-                    controllers=controller_workflows(runtime, read_only=read_only))
+                    controllers=controller_workflows(runtime, read_only=read_only,
+                                                     journals=journals, inventory=inventory))
         data['ha_readiness'] = assess_ha(data)
         data['device_rooms'] = device_rooms()
-        data['scene_workflow'] = scene_snapshot()
+        data['scene_workflow'] = scene_snapshot(journals=journals)
         data['group_workflow'] = rooms.overview()
         if read_only:
             data['group_workflow'].update(programming_enabled=False, disabled_reason='Read-only preview')

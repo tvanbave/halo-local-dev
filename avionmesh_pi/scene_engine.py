@@ -101,9 +101,9 @@ class SceneEngine:
             ids.add(row['id']); refs.add(row['reference'])
         return rows
 
-    def _pending(self):
+    def _pending(self, *, presentation_history=None):
         from .scene_legacy import unresolved
-        legacy = unresolved(self)
+        legacy = unresolved(self, journals=presentation_history)
         legacy_ids = {identifier for row in legacy for identifier in row['detail']['legacy_sources']}
         return [j for j in self.r.store.journals(pending=True)
                 if j['kind'] == 'scene' and j['id'] not in legacy_ids] + legacy
@@ -119,8 +119,10 @@ class SceneEngine:
             raise RuntimeError('Scene belongs to a different admitted mesh; no commands sent')
         return row
 
-    def status(self):
-        pending = self._pending()
+    def status(self, *, presentation_history=None):
+        # The HTTP snapshot has already loaded these receipts. Direct status
+        # calls and every operation continue to read the current history.
+        pending = self._pending(presentation_history=presentation_history)
         affected = {j['detail']['scene_id'] for j in pending}
         rows = copy.deepcopy(self._rows())
         existing = {r['id'] for r in rows}

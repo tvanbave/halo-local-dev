@@ -456,6 +456,9 @@ class SceneEndToEndTests(unittest.IsolatedAsyncioTestCase):
         duplicate = self.legacy_receipt('b' * 32)
         response = await self.client.get('/api/scenes', headers=self.headers)
         state = await response.json()
+        snapshot = await self.client.get('/api/snapshot', headers=self.headers)
+        self.assertEqual(snapshot.status, 200)
+        self.assertEqual((await snapshot.json())['scene_workflow'], state)
         self.assertEqual(len(state['operations']), 1)
         progress = state['operations'][0]['progress']
         self.assertTrue(progress['legacy_ambiguous'])

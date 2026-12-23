@@ -309,12 +309,54 @@ connected. Its last signal reading may be older than its latest mesh traffic.
 Response times begin at the bridge. An MQTT publish time measures the local
 publish call. Home Assistant may display the change later.
 
+The bridge processes MQTT commands in arrival order. Adjacent adjustments
+to one light or group can combine. An intervening light, group or scene
+keeps the changes separate. During a short Bluetooth outage, only unsent
+light and group commands can wait for reconnection, for up to 30 seconds
+from receipt. Scene recalls never wait across a disconnect. If a queue
+already holds 128 pending commands, a new command needing a separate slot
+is refused. Check **MQTT queue full** and **Expired MQTT commands** when
+diagnosing a busy automation.
+
 For a scene, compare dispatch time with the first matching report and the gap
 until all members report the requested brightness and white temperature. To
 compare a group with its direct wall control, send the same brightness to the
 same group from each and let the lights report between commands. Diagnostics
 compares complete sets of readings for the same membership within one connection.
 Radio reports cannot tell you exactly when each lamp visibly changed.
+
+### Radio sends
+
+**Settings → Bridge health** shows how many radio sends remain. The bridge
+uses one number each time it prepares a mesh message, including a read request
+or a send that fails. At zero, it stops sending. Neither restarting the Pi nor
+restoring a backup replenishes this counter.
+
+After an hour the bridge estimates daily use and time remaining from up to
+24 hours of activity. A restart clears the usage sample. **Open diagnostics →
+Radio sends** breaks down startup reads, routine reads, command feedback,
+background checks and other traffic. Activity can vary substantially from day
+to day. Home warns at 10% remaining or an estimated year left, and again at
+1% or about 90 days. If warned, check for frequent automations and unnecessary
+manual reads. Keep a current off-Pi backup and plan a supported migration
+before reaching the limit. There is no automatic rollover.
+
+Routine checks skip recent readings and check missing fields individually.
+Commands still get a separate, prompt status check. A reading expires after
+two minutes even if the next check gets no reply.
+
+For an **experimental** shared status check on a test installation, set
+`HALO_SHARED_STATUS_READS=true` in `.env` and recreate the bridge container.
+This option defaults to off in both Compose setups. It requires startup
+and periodic checks to be enabled. A field qualifies when at least four
+lights need it and at least 75% answer the startup request. The bridge can
+then ask once for that field across the mesh, at most once a minute, and
+follow up with each light that missed it. Poor coverage, dropped packets or
+a send failure turn off shared checks for the affected readings. A mesh
+reconnect or inventory change clears the qualification until the next startup.
+Diagnostics shows which fields qualify. Check performance with your controllers before
+using this routinely. To return to individual polling, remove the option and
+recreate the bridge container.
 
 ## Removing lights, controllers, groups and scenes
 

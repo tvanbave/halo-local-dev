@@ -21,12 +21,10 @@ SCENE_COMMAND_LIFETIME_MS = 120000
 # on. HALO commands have no known fade time, so a valid transition is accepted and ignored: the
 # light changes at once, as with transition 0. Anything else unknown still rejects the command.
 MAX_IGNORED_TRANSITION_S = 3600
-# dev99: a light command that arrives while the Bluetooth link is reconnecting (inside the
-# runtime's availability hold), or was still queued when the link dropped, is kept - newest per
-# light - and queued again when the new session starts, unless it is older than this by then.
-# Only never-dispatched commands are kept; scene commands are not.
+# Keep only unsent light commands across a brief Bluetooth reconnect. Both
+# queues have the same bound so a full queue can move intact in either direction.
 HELD_COMMAND_MS = 30000
-MAX_HELD_COMMANDS = 128
+MAX_COMMANDS = 128
 
 
 def merge_light_values(previous, values):
@@ -53,6 +51,7 @@ def strip_transition(values):
 
 
 class QueuedCommand(NamedTuple):
+    target: int | tuple[str, str]
     received: int
     generation: int
     epoch: int
@@ -60,18 +59,22 @@ class QueuedCommand(NamedTuple):
     field_times: dict
     released: int | None = None
 
-    def fresh_fields(self, now, lifetime):
+    @property
+    def lifetime(self):
+        return SCENE_COMMAND_LIFETIME_MS if isinstance(self.target, tuple) else COMMAND_LIFETIME_MS
+
+    def fresh_fields(self, now, *, held=False):
+        if held:
+            return {k: ts for k, ts in self.field_times.items() if 0 <= now - ts <= HELD_COMMAND_MS}
         # Reconnection grants time to acquire the radio, but can never reset the
         # age of an adjustment, even if the link drops again before dispatch.
         if self.released is None:
-            return {k: ts for k, ts in self.field_times.items() if 0 <= now - ts <= lifetime}
+            return {k: ts for k, ts in self.field_times.items() if 0 <= now - ts <= self.lifetime}
         return {k: ts for k, ts in self.field_times.items()
-                if 0 <= now - ts <= HELD_COMMAND_MS and 0 <= now - max(ts, self.released) <= lifetime}
+                if 0 <= now - ts <= HELD_COMMAND_MS and 0 <= now - max(ts, self.released) <= self.lifetime}
 
-
-class HeldCommand(NamedTuple):
-    field_times: dict
-    values: dict
+    def with_fields(self, field_times):
+        return self._replace(values={k: self.values[k] for k in field_times}, field_times=field_times)
 
 
 class _CommandNotStarted(RuntimeError):
@@ -142,8 +145,8 @@ class MqttService:
         self.runtime, self.config = runtime, config
         self.client_factory = client_factory
         self.outbox = Outbox(runtime.clock, capacity=65536,event_capacity=256, timings=runtime.command_timings)
-        self.commands = OrderedDict()
-        self.held = OrderedDict()  # target -> HeldCommand while the link reconnects
+        self.commands = deque()
+        self.held = deque()
         self.broker_epoch = 0
         self.connected_since = None
         self.scene_cleanup_acks = {}
@@ -170,13 +173,15 @@ class MqttService:
             # Dispatch removes a command from the queue before its first setter, so
             # everything still queued here was never sent and is safe to send later.
             now = runtime.clock()
-            for target, intent in self.commands.items():
-                if isinstance(target, tuple):
+            for intent in self.commands:
+                if isinstance(intent.target, tuple):
                     self.counts['session_commands_dropped'] += 1
                 else:
-                    fresh = intent.fresh_fields(now, COMMAND_LIFETIME_MS)
+                    fresh = intent.fresh_fields(now)
                     if fresh:
-                        self._hold(target, {k: intent.values[k] for k in fresh}, fresh)
+                        # Copy each entry intact, even if a dropped scene or
+                        # expired command used to separate two identical targets.
+                        self._append(self.held, intent.with_fields(fresh))
                     else:
                         self.counts['expired_command'] += 1
         else:
@@ -187,29 +192,43 @@ class MqttService:
         if runtime.mesh_ready and runtime.mqtt_ready and self.held:
             self._release_held()
 
-    def _hold(self, target, values, field_times):
-        previous = self.held.get(target)
-        if previous is None and len(self.held) >= MAX_HELD_COMMANDS:
+    def _append(self, queue, intent):
+        # deque(maxlen=...) would silently evict the oldest pending command.
+        if len(queue) >= MAX_COMMANDS:
+            # A reconnect can outlast the hold on a command, and a scene
+            # verification can outlast the light commands queued behind it.
+            # Reclaim expired slots without moving or replacing a live head.
+            held = queue is self.held
+            now = self.runtime.clock()
+            for _ in range(len(queue)):
+                pending = queue.popleft()
+                if pending.fresh_fields(now, held=held):
+                    queue.append(pending)
+                elif held:
+                    self.counts['held_command_expired'] += 1
+                    self.counts['held_fields_expired'] += len(pending.field_times)
+                else:
+                    self.counts['expired_command'] += 1
+        if len(queue) >= MAX_COMMANDS:
             self.counts['command_overflow'] += 1
-            return
-        merged = merge_light_values(previous.values if previous else None, values)
-        times = {**(previous.field_times if previous else {}), **field_times}
-        self.held[target] = HeldCommand({k: times[k] for k in merged}, merged)
-        self.held.move_to_end(target)
+            return False
+        queue.append(intent)
+        return True
 
     def _release_held(self):
         """Queue held commands for the new session; each gets a fresh admission window."""
         now = self.runtime.clock()
-        held, self.held = self.held, OrderedDict()
-        for target, (field_times, values) in held.items():
-            fresh = {k: ts for k, ts in field_times.items() if 0 <= now - ts <= HELD_COMMAND_MS}
+        while self.held:
+            intent = self.held.popleft()
+            field_times = intent.field_times
+            fresh = intent.fresh_fields(now, held=True)
             if len(fresh) != len(field_times):
                 self.counts['held_fields_expired'] += len(field_times) - len(fresh)
             if not fresh:
                 self.counts['held_command_expired'] += 1
                 continue
-            self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch,
-                                                  {k: values[k] for k in fresh}, fresh, released=now)
+            self.commands.append(intent.with_fields(fresh)._replace(
+                received=now, generation=self.runtime.generation, released=now))
             self.counts['held_command_released'] += 1
         if self.commands:
             self.command_wake.set()
@@ -280,52 +299,56 @@ class MqttService:
                 return
             if ignored_transition:
                 self.counts['transition_ignored'] += 1
-            if holding:
-                self._hold(target, values, dict.fromkeys(values, self.runtime.clock()))
-                self.counts['held_command'] += 1
-                return
-        if target not in self.commands and len(self.commands) >= 128:
-            self.counts["command_overflow"] += 1
-            return
+        queue = self.held if holding else self.commands
         now = self.runtime.clock()
         field_times = dict.fromkeys(values, now)
         released = None
-        previous = self.commands.get(target)
-        if previous is not None:
+        # A group, a member light and a scene may all change the same lamp.
+        # Only combine consecutive edits to one light or group. Moving older
+        # fields past another command can overwrite that command's effect.
+        previous = queue[-1] if queue else None
+        if (previous and not scene_command and previous.target == target
+                and previous.epoch == self.broker_epoch
+                and (holding or previous.generation == self.runtime.generation)):
+            fresh = previous.field_times if holding else previous.fresh_fields(now)
+            values = merge_light_values({k: previous.values[k] for k in fresh}, values)
+            for field in values.keys() - field_times.keys():
+                field_times[field] = fresh[field]
+                released = previous.released
+            queue.pop()
             self.counts['coalesced_command'] += 1
-            if not scene_command and previous.generation == self.runtime.generation and previous.epoch == self.broker_epoch:
-                fresh = previous.fresh_fields(now, COMMAND_LIFETIME_MS)
-                values = merge_light_values({k: previous.values[k] for k in fresh}, values)
-                for field in values.keys() - field_times.keys():
-                    field_times[field] = fresh[field]
-                    released = previous.released
-        self.commands[target] = QueuedCommand(now, self.runtime.generation, self.broker_epoch,
-                                               values, field_times, released)
-        self.command_wake.set()
+        intent = QueuedCommand(target, now, self.runtime.generation, self.broker_epoch, values, field_times, released)
+        if not self._append(queue, intent):
+            return
+        if holding:
+            self.counts['held_command'] += 1
+        else:
+            self.command_wake.set()
 
-    def _command_lifetime(self, target):
-        return SCENE_COMMAND_LIFETIME_MS if isinstance(target, tuple) else COMMAND_LIFETIME_MS
+    def _is_head(self, intent):
+        # Identity matters even for equal commands received in the same millisecond.
+        return bool(self.commands) and self.commands[0] is intent
 
-    def _admit_command(self, target, intent):
-        when, generation, epoch = intent.received, intent.generation, intent.epoch
-        if epoch != self.broker_epoch or not self.runtime.mqtt_ready:
+    def _admit_command(self, intent):
+        if intent.epoch != self.broker_epoch or not self.runtime.mqtt_ready:
             raise _CommandNotStarted('broker_commands_dropped')
-        if generation != self.runtime.generation or not self.runtime.mesh_ready:
+        if intent.generation != self.runtime.generation or not self.runtime.mesh_ready:
             raise _CommandNotStarted('session_commands_dropped')
-        if isinstance(target, tuple) and not exposed_scene(self.runtime, target[1]):
+        if isinstance(intent.target, tuple) and not exposed_scene(self.runtime, intent.target[1]):
             raise _CommandNotStarted('scene_unavailable')
-        if not 0 <= self.runtime.clock() - when <= self._command_lifetime(target):
-            raise _CommandNotStarted('expired_command')
-        if target in self.commands and self.commands[target] is not intent:
+        if not self._is_head(intent):
             raise _CommandNotStarted('superseded_command')
-        # An unrelated fresh update cannot extend the lifetime of an older field.
         now = self.runtime.clock()
-        fresh = intent.fresh_fields(now, self._command_lifetime(target))
+        if not 0 <= now - intent.received <= intent.lifetime:
+            raise _CommandNotStarted('expired_command')
+        # An unrelated fresh update cannot extend the lifetime of an older field.
+        fresh = intent.fresh_fields(now)
         if len(fresh) != len(intent.field_times):
             if not fresh:
                 raise _CommandNotStarted('expired_command')
-            self.commands[target] = intent._replace(values={k: intent.values[k] for k in fresh}, field_times=fresh)
+            self.commands[0] = intent.with_fields(fresh)
             raise _CommandNotStarted('superseded_command')
+        return max(.001, (intent.lifetime - (now - intent.received)) / 1000)
 
     async def command_loop(self):
         while True:
@@ -335,44 +358,43 @@ class MqttService:
                 continue
             # Keep the intent queued while waiting: a newer value can coalesce,
             # and a broker/BLE boundary can discard it before any radio work.
-            target, waiting = next(iter(self.commands.items()))
-            intent = waiting
+            intent = self.commands[0]
+            target = intent.target
             try:
-                self._admit_command(target, waiting)
-                remaining = max(.001, (self._command_lifetime(target) - (self.runtime.clock() - waiting[0])) / 1000)
+                remaining = self._admit_command(intent)
                 async with self.runtime.foreground_request(timeout=remaining):
-                    intent = self.commands.get(target)
-                    if intent is None:
+                    if not self._is_head(intent):
                         continue
-                    self._admit_command(target, intent)
-                    remaining = max(.001, (self._command_lifetime(target) - (self.runtime.clock() - intent[0])) / 1000)
+                    remaining = self._admit_command(intent)
                     def admit_first_setter():
-                        self._admit_command(target, intent)
-                        if self.commands.get(target) is intent:
-                            del self.commands[target]
+                        self._admit_command(intent)
+                        self.commands.popleft()
                     # Actual lock acquisition is bounded and retained by control.
                     # Keep this intent coalescible until the final pre-setter hook;
                     # after that removal it is never requeued after uncertainty.
                     if isinstance(target, tuple):
                         await self.runtime.scene_engine.activate(target[1], admission=admit_first_setter,
-                                                                 source='mqtt', received_ms=intent[0])
+                                                                 source='mqtt', received_ms=intent.received)
                     else:
-                        await self.runtime.control(target, intent[3], confirm=False, generation=intent[1],
-                            admission=admit_first_setter, admission_timeout=remaining, received_ms=intent[0])
+                        await self.runtime.control(target, intent.values, confirm=False, generation=intent.generation,
+                            admission=admit_first_setter, admission_timeout=remaining, received_ms=intent.received)
                     self.counts["commands_sent"] += 1
             except _CommandNotStarted as error:
-                if self.commands.get(target) is intent:
-                    del self.commands[target]
+                if self._is_head(intent):
+                    self.commands.popleft()
+                elif error.reason in ('broker_commands_dropped', 'session_commands_dropped'):
+                    # The boundary already counted or held the waiting entry.
+                    continue
                 self.counts[error.reason] += 1
             except OperationNotStarted as error:
                 # A replacement intent has its own fresh deadline and remains
                 # queued; the original request is not replayed.
-                if self.commands.get(target) is intent:
-                    del self.commands[target]
+                if self._is_head(intent):
+                    self.commands.popleft()
                     self.counts['expired_command' if error.code in ('background_read_busy', 'mesh_busy') else 'command_failed'] += 1
             except (ValueError, RuntimeError, asyncio.TimeoutError):
-                if self.commands.get(target) is intent:
-                    del self.commands[target]
+                if self._is_head(intent):
+                    self.commands.popleft()
                 self.counts["command_failed"] += 1
 
     async def publish_loop(self, client):

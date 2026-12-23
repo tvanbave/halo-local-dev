@@ -65,6 +65,19 @@ backup does not change the lights or their native assignments.
 A backup left only on the same SD card cannot help if that card fails. Download
 a copy to another device or enable the encrypted second copy described below.
 
+Starting with dev109, the bridge reopens each new full backup and rehearses
+the replacement database rebuild on a temporary copy. This applies to manual,
+scheduled, pre-update and transfer files, with or without a password where
+allowed. The rebuilt database must also fit the 8 MiB limit. If the check
+fails, the bridge keeps earlier copies, leaves the backup reminder unchanged
+and stops any pending Settings update before restart. Review the reported
+problem on the original Pi. Keep your last good file.
+
+Existing files do not gain this check retroactively. Run a restore preview to
+check an older file. The destination still checks its own installation before
+applying a backup. A successful file check cannot establish that another Pi
+has stopped transmitting or that lights respond.
+
 ## Before updating the bridge
 
 Starting with dev108, **Settings → Bridge updates** automatically makes a

@@ -191,7 +191,15 @@ class ObservationRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((progress['lights'], progress['answered'], progress['skipped']), (10, 10, 0))
         self.assertEqual(progress['last_completed_generation'], self.runtime.generation)
         self.assertEqual(len(self.runtime.device_states()), 10)
-        self.assertEqual(len(self.mesh.frames), 60)
+        # The middle pass has no due fields. The next pass renews both
+        # readings before the original two-minute freshness window expires.
+        self.assertEqual(len(self.mesh.frames), 40)
+        for target in range(40001, 40011):
+            reads = [(when, p.payload[1]) for when, p in self.mesh.frames if p.mcp_address == target]
+            self.assertEqual([noun for _, noun in reads], [10, 29, 10, 29])
+            for first, second in zip(reads[:2], reads[2:]):
+                self.assertGreaterEqual(second[0] - first[0], 60_000)
+                self.assertLess(second[0] - first[0], 120_000)
         self.assertFalse(self.runtime.mqtt_ready)
         self.assertEqual(self.messages, [])
         for _, p in self.mesh.frames:
@@ -276,7 +284,11 @@ class ObservationRefreshTests(unittest.IsolatedAsyncioTestCase):
         reload_inventory(self.runtime)
         visited = []
 
-        async def read(target, *, field_gap):
+        async def read(target, *, field_gap, missing_only=False, before=None):
+            # This is still the first individual pass when it resumes. No
+            # routine age filter or startup broadcast should suppress a read.
+            self.assertFalse(missing_only)
+            self.assertIsNone(before)
             visited.append(target)
             if target in (40004, 40231, 40505):
                 self.runtime._queue_light_refresh(301, None, [ids[0]], settle_ms=0)

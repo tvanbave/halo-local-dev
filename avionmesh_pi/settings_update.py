@@ -125,9 +125,11 @@ class BridgeUpdates:
                 manager = self.runtime.backup_manager
                 try:
                     await manager.schedule.updates.save(manager, target)
-                except Exception:
-                    self.backup_error = ('Update stopped before restart. Could not verify a full backup. '
-                                         'Check free space and Backup & restore before trying again.')
+                except Exception as exc:
+                    from .backup_schedule import backup_check_failure
+                    reason = backup_check_failure(exc) or ('Could not verify a full backup. '
+                        'Check free space and Backup & restore before trying again.')
+                    self.backup_error = 'Update stopped before restart. ' + reason
                     await write(writer, {'action': 'cancel'})
                     return
                 await write(writer, {'action': 'restart'})

@@ -97,11 +97,11 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_off_supersedes_unsent_level_and_new_on_uses_its_own_level(self):
         self.send_values(40001, state='ON', brightness=111, color_temp=4000)
         self.send_values(40001, state='OFF')
-        self.assertEqual(self.mqtt.commands[40001].values, {'state':'OFF'})
+        self.assertEqual(self.mqtt.commands[0].values, {'state':'OFF'})
         self.send_values(40001, brightness=70)
-        self.assertEqual(self.mqtt.commands[40001].values, {'brightness':70})
+        self.assertEqual(self.mqtt.commands[0].values, {'brightness':70})
         self.send_values(40001, state='ON')
-        self.assertEqual(self.mqtt.commands[40001].values, {'state':'ON'})
+        self.assertEqual(self.mqtt.commands[0].values, {'state':'ON'})
 
     async def test_unsupported_adjustments_cannot_poison_switch_or_group_power(self):
         from avionmesh_pi.lifecycle import reload_inventory
@@ -114,7 +114,8 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
             self.send_values(target, brightness=210)
             self.send_values(target, state='ON')
             self.send_values(target, color_temp=4000)
-            self.assertEqual(self.mqtt.commands[target].values, {'state':'ON'})
+            self.assertEqual(self.mqtt.commands[-1].target, target)
+            self.assertEqual(self.mqtt.commands[-1].values, {'state':'ON'})
         self.assertEqual(self.mqtt.counts['invalid_command'], 4)
 
     async def test_new_colour_does_not_extend_expired_brightness_at_dispatch(self):
@@ -240,7 +241,7 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.finish_background()
         await self.until(lambda: self.mqtt.counts['expired_command'] == 1)
         self.assertEqual(self.setters(), [])
-        self.assertEqual(self.mqtt.commands, {})
+        self.assertFalse(self.mqtt.commands)
 
     async def test_expired_first_deadline_does_not_discard_newer_coalesced_intent(self):
         original = self.runtime.foreground_request
@@ -313,7 +314,7 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
             await background
         await self.until(lambda: self.runtime._foreground_requests == 0)
         self.assertEqual(self.setters(), [])
-        self.assertEqual(self.mqtt.commands, {})
+        self.assertFalse(self.mqtt.commands)
 
     async def test_uncertain_send_is_not_requeued(self):
         sends = []
@@ -327,7 +328,7 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(5):
                 await asyncio.sleep(0)
         self.assertEqual(len(sends), 1)
-        self.assertEqual(self.mqtt.commands, {})
+        self.assertFalse(self.mqtt.commands)
 
     def mqtt_module(self):
         # run() uses only Will when an explicit fake client factory is provided.
@@ -388,7 +389,7 @@ class MqttReliabilityTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await self.until(lambda: self.mqtt.counts['commands_sent'] == 1)
         self.assertEqual([p.payload[5] for p in self.setters()], [77])
-        self.assertEqual(self.mqtt.commands, {})
+        self.assertFalse(self.mqtt.commands)
 
     async def test_unexpected_command_worker_failure_stops_mqtt_service(self):
         self.mqtt.client_factory = Broker

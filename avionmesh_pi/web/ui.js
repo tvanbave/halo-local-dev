@@ -683,10 +683,22 @@ function duplicateGroups() {
     if ([...gs[i].members].sort().join() === [...gs[j].members].sort().join()) out.push([gs[i], gs[j]]);
   return out;
 }
+function radioWarning(usage) {
+  if (usage?.warning === 'exhausted') return 'The bridge has used all its radio sends';
+  if (usage?.warning === 'critical') return 'Radio send capacity is critically low';
+  if (usage?.warning === 'low') return 'Plan ahead for the radio send limit';
+  return '';
+}
+function radioAdvice(usage) {
+  if (usage.remaining === 0) return 'The bridge can no longer send commands. Keep the current installation and backup intact.';
+  return 'Review usage and plan a migration before the limit. Restarting or restoring cannot replenish the count.';
+}
 function attentionItems() {
   const items = [], ls = lights();
   if (!S.synced) return items;
   const st = S.status || {};
+  const warning = radioWarning(st.radio_usage);
+  if (warning) items.push({t:warning, s:radioAdvice(st.radio_usage), a:'Open diagnostics', f:"go('diagnostics')"});
   if (st.backup_schedule_problem) items.push({t:'Check scheduled backups', s:'Open Backup and restore in Settings to see which copies were saved.', a:'Settings', f:"go('settings')"});
   if (st.pending_transactions) items.push({t:`${st.pending_transactions} unfinished operation${st.pending_transactions === 1 ? ' needs' : 's need'} review`, s:'Review them in Operations. Nothing is retried automatically.', a:'Review operations', f:"go('operations')"});
   if (st.publication_pending) items.push({t:`${st.publication_pending} removed device${st.publication_pending === 1 ? ' is' : 's are'} still being cleaned up in Home Assistant`, s:'Removal is confirmed. The bridge finishes the cleanup on its own; Operations can also retry it now.', a:'Open Operations', f:"go('operations')"});
@@ -2953,6 +2965,38 @@ function bridgeDuration(ms) {
   if (h) return h + ' h ' + (m % 60) + ' min';
   return m ? m + ' min ' + (s % 60) + ' s' : s + ' s';
 }
+function radioEstimate(usage) {
+  if (usage.remaining === 0) return 'Limit reached';
+  if (!Number.isFinite(usage.per_day)) return 'Estimate available after one hour';
+  if (!usage.per_day || !Number.isFinite(usage.days_remaining)) return 'No recent sends';
+  const days = usage.days_remaining;
+  const time = days === 0 ? 'under 1 day' : 'about ' + days.toLocaleString() + (days === 1 ? ' day' : ' days');
+  return usage.per_day.toLocaleString() + '/day · ' + time + ' left at this rate';
+}
+function radioUsageCard(usage, row) {
+  if (!Number.isFinite(usage?.remaining)) return '';
+  const counts = usage.since_start || {}, shared = usage.shared_fields || [];
+  const fields = [shared.includes('brightness') && 'power and brightness', shared.includes('color_temp') && 'colour temperature'].filter(Boolean);
+  const warning = radioWarning(usage);
+  const sample = Number.isFinite(usage.sample_minutes) && usage.sample_minutes > 0
+    ? bridgeDuration(usage.sample_minutes * 60000) : 'First minute in progress';
+  return `<section class="card radio-usage" aria-labelledby="radioUsageTitle"><h3 id="radioUsageTitle">Radio sends</h3>
+    ${warning ? `<p class="callout warn"><span><b>${esc(warning)}</b> · ${esc(radioAdvice(usage))}</span></p>` : ''}
+    <dl class="kv">
+      ${row('Sends left', usage.remaining.toLocaleString())}
+      ${row('Estimated usage', radioEstimate(usage))}
+      ${row('Sample duration', sample)}
+      ${row('Routine checks', fields.length ? 'Shared · ' + fields.join(', ') : 'Individual checks only')}
+    </dl>
+    <p class="hint">Each request uses one number, even if the light never replies. A restart clears the usage sample and keeps the remaining count. Estimates use up to 24 hours of recent activity.</p>
+    <h4>Sends since startup</h4><dl class="kv">
+      ${row('Startup readings', (counts.startup || 0).toLocaleString())}
+      ${row('Routine readings', (counts.routine || 0).toLocaleString())}
+      ${row('Command feedback', (counts.feedback || 0).toLocaleString())}
+      ${row('Background checks', (counts.checks || 0).toLocaleString())}
+      ${row('Commands and other work', (counts.other || 0).toLocaleString())}
+    </dl></section>`;
+}
 function viewDiagnostics() {
   const st = S.status || {}, link = st.relay_health || {}, mqtt = st.mqtt_metrics || {};
   const counts = mqtt.counters || {}, past = link.history || [];
@@ -2971,11 +3015,13 @@ function viewDiagnostics() {
         ${row('MQTT connected', !st.mqtt_enabled ? 'Disabled' : st.mqtt_ready ? bridgeDuration(mqtt.connected_ms) : 'Offline')}
         ${row('Commands held', mqtt.held_commands ?? 0)}</dl>
         ${st.pending_transactions ? `<p>${Number(st.pending_transactions)} unfinished. Check these before making another change.</p>${opsReviewButton()}` : ''}</div>
+      ${radioUsageCard(st.radio_usage, row)}
       <div class="card"><h3>Communication issues</h3><dl class="kv">
         ${row('Bluetooth errors', link.failures ?? 0)}
         ${row('Silent relay switches', link.silent_switches ?? 0)}
         ${row('Dropped radio messages', st.transport_dropped ?? 0)}
         ${row('Failed MQTT commands', counts.command_failed ?? 0)}
+        ${row('MQTT queue full', counts.command_overflow ?? 0)}
         ${row('Expired MQTT commands', (counts.expired_command || 0) + (counts.held_command_expired || 0))}
         ${row('Dropped on broker change', counts.broker_commands_dropped ?? 0)}</dl>
         ${st.last_error ? `<p class="hint">Last bridge error · ${esc(st.last_error)}</p>` : ''}
@@ -3018,6 +3064,7 @@ function bridgeHealthCard() {
       <dt>Since startup</dt><dd>${esc(errors)} Bluetooth error${errors === 1 ? '' : 's'} · ${esc(switches)} silent relay switch${switches === 1 ? '' : 'es'}</dd>
       <dt>MQTT broker</dt><dd><span class="dot ${!st.mqtt_enabled ? 'warn' : st.mqtt_ready ? '' : 'bad'}"></span>${broker}${st.mqtt_enabled && st.mqtt_ready ? duration(mqtt.connected_ms) : ''}</dd>
       <dt>Fresh light readings</dt><dd>${fresh} of ${lights().length}</dd>
+      ${Number.isFinite(st.radio_usage?.remaining) ? `<dt>Radio sends left</dt><dd>${radioWarning(st.radio_usage) ? '<span class="dot warn"></span>' : ''}${esc(st.radio_usage.remaining.toLocaleString())} · ${esc(radioEstimate(st.radio_usage))}</dd>` : ''}
       <dt>Inventory</dt><dd>${controls} controller${controls === 1 ? '' : 's'} · ${groups} group${groups === 1 ? '' : 's'}</dd>
       <dt>Unfinished operations</dt><dd>${esc(st.pending_transactions ?? '–')}</dd>
       <dt>Publication cleanup</dt><dd>${esc(st.publication_pending ?? 0)}</dd>
@@ -3281,10 +3328,11 @@ function applySnapshot(d) {
   // The stream repeats the whole snapshot every second. Re-render only when something shown changed,
   // so open menus, focus and clicks are not interrupted.
   const sig = JSON.stringify([S.devices, S.groups, S.roomMap, st.pairing, st.mesh_ready, st.bluetooth_starting, st.bluetooth_startup_retrying, st.pending_transactions, st.publication_pending, st.backup_schedule_problem, st.sequence_history?.admission_mode,
-    S.view === 'diagnostics' ? [Math.floor((st.relay_health?.uptime_ms || 0)/8000), st.relay_health?.connections,
+    st.radio_usage?.warning,
+    S.view === 'diagnostics' ? [st.radio_usage?.sample_minutes, st.radio_usage?.shared_fields, Math.floor((st.relay_health?.uptime_ms || 0)/8000), st.relay_health?.connections,
       st.relay_health?.failures, st.mqtt_metrics?.counters, st.transport_dropped, st.command_timings?.recent?.map(t => [t.id,t.status,t.members_matched,t.first_report_ms,t.all_reports_ms])] : null,
     S.view === 'scenes' || S.view === 'settings' ? st.scene_refresh : null,
-    S.view === 'settings' ? [st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity,
+    S.view === 'settings' ? [st.radio_usage?.sample_minutes, st.radio_usage?.days_remaining, st.command_timings, st.relay_scan_number, st.relay_extended_scan, st.relay_identity,
       Math.floor((st.relay_health?.uptime_ms || 0) / 15000), st.relay_health?.watching, st.relay_health?.failures,
       st.relay_health?.silent_switches, st.keypad_binding_refresh, st.backup_reminder] : null, st.last_error, st.mqtt_enabled, st.mqtt_ready, st.startup_read, S.groupWorkflow, S.controllerViews, S.sceneWorkflow, sceneEpoch, st.jobs, st.keypad_saves, st.keypad_progress, st.anyplace_progress, st.claim_progress, S.view === 'add' && S.wiz?.step === 1 ? wizRows().map(rowSeenState) : null]);
   if (sig !== lastSig) { lastSig = sig; renderSoon(); }
